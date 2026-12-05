@@ -1,6 +1,6 @@
 """
 Client (User / Request Side)
-CECS 327 - Distributed Search Engine, Milestones 1-4
+CECS 327 - Distributed Search Engine, Milestones 1-5
 
 Run from the repository root:
     python3 client/client.py
@@ -13,6 +13,17 @@ Run from the repository root:
     python3 client/client.py --coord-status --show-wire
     python3 client/client.py --demo-conflict 16 --evidence-file logs/m4_conflict.json
     python3 client/client.py --observe-leader 60 --evidence-file logs/m4_leader.json
+
+Milestone 5 (transactions and fault tolerance):
+    python3 client/client.py --txn 16 "Raft" "Leader election and log replication"
+    python3 client/client.py --txn 16 "Raft" "..." --txn-id txn-<id printed earlier>
+    python3 client/client.py --demo-failover "load balancing" --evidence-file logs/m5_failover_evidence.json
+    python3 client/client.py --demo-recovery 16 --evidence-file logs/m5_recovery_evidence.json
+
+A transaction carries a txn_id chosen by the client. If no reply arrives the
+outcome is UNCERTAIN (the gateway may already have committed), so the client
+retries with the SAME txn_id; the gateway deduplicates by txn_id so that a
+retry can never apply the update twice.
 
 The client talks ONLY to the gateway at 127.0.0.1:8000. The gateway
 handles index shards, group replication, publication to the broker, and
@@ -43,6 +54,9 @@ from common.protocol import MAX_MESSAGE_BYTES, ProtocolError, marshal, recv_byte
 HOST = "127.0.0.1"
 PORT = 8000
 SOCKET_TIMEOUT_SECONDS = 15
+# Milestone 5: an update may wait up to 20 s for the distributed lock
+# (gateway/coord_bridge.py LOCK_TIMEOUT) and then multicast to 6 members.
+TXN_TIMEOUT_SECONDS = 30
 log = get_logger("client")
 CLIENT_ID = f"client-{os.getpid()}-{uuid.uuid4().hex[:8]}"
 
@@ -83,8 +97,33 @@ def receive_message(client_socket):
     return unmarshal(recv_bytes(client_socket))
 
 
-def exchange_message(request, show_wire=False):
-    """Marshal, send a request to the gateway, and receive its reply."""
+FAILURE_NOT_SENT = "not_sent"      # M5: the request never reached the gateway
+FAILURE_UNCERTAIN = "uncertain"    # M5: request was sent but no valid reply came back
+
+
+def client_failure(kind, error):
+    """M5: describe a failed exchange instead of returning None.
+
+    not_sent  - connecting failed, so the gateway cannot have acted on it.
+    uncertain - the bytes were sent, then the reply was lost, late or invalid;
+                the gateway MAY have done the work. Never treat as a failure.
+    """
+    return {"_client_failure": kind, "error": str(error)}
+
+
+def is_client_failure(response):
+    return isinstance(response, dict) and "_client_failure" in response
+
+
+def exchange_message(request, show_wire=False, report_failure=False, timeout=None):
+    """Marshal, send a request to the gateway, and receive its reply.
+
+    By default a failed exchange returns None, exactly as in Milestones 1-4.
+    With report_failure=True (Milestone 5) it returns client_failure(...) so a
+    caller can tell "never sent" apart from "sent, but no reply".
+    """
+    timeout = SOCKET_TIMEOUT_SECONDS if timeout is None else timeout
+    sent = False
     try:
         # Every client send is a Lamport event. Add metadata without changing
         # the existing query/update/status schema used in Milestones 1-3.
@@ -102,8 +141,9 @@ def exchange_message(request, show_wire=False):
             print("3. Unmarshalled request (Python dictionary):", unmarshal(wire_request))
 
         # One request and one reply per TCP connection, like Milestone 1.
-        with socket.create_connection((HOST, PORT), timeout=SOCKET_TIMEOUT_SECONDS) as client_socket:
-            client_socket.settimeout(SOCKET_TIMEOUT_SECONDS)
+        with socket.create_connection((HOST, PORT), timeout=timeout) as client_socket:
+            client_socket.settimeout(timeout)
+            sent = True    # from here on, part or all of the request may have arrived
             client_socket.sendall(wire_request)
             log.info("CLOCK SEND local=%d sender=%s request_id=%s",
                      request["lamport_ts"], CLIENT_ID, request["request_id"])
@@ -133,15 +173,20 @@ def exchange_message(request, show_wire=False):
             raise ProtocolError("gateway returned a mismatched request_id")
         return response
 
-    except ConnectionRefusedError:
+    except ConnectionRefusedError as error:
         log.error("Could not connect to gateway at %s:%d. Start the gateway first.", HOST, PORT)
-    except (socket.timeout, TimeoutError):
+        failure = client_failure(FAILURE_NOT_SENT, error)
+    except (socket.timeout, TimeoutError) as error:
         log.error("Gateway response timed out.")
+        failure = client_failure(FAILURE_UNCERTAIN if sent else FAILURE_NOT_SENT,
+                                 str(error) or "timed out")
     except (ProtocolError, ConnectionError) as error:
         log.error("Invalid or incomplete message: %s", error)
+        failure = client_failure(FAILURE_UNCERTAIN if sent else FAILURE_NOT_SENT, error)
     except OSError as error:
         log.error("Network error: %s", error)
-    return None
+        failure = client_failure(FAILURE_UNCERTAIN if sent else FAILURE_NOT_SENT, error)
+    return failure if report_failure else None
 
 
 def send_request(query, show_wire=False):
@@ -200,6 +245,184 @@ def send_coord_status(show_wire=False):
     returns the leader they agree on, its term, and the lock state.
     """
     return exchange_message({"request_id": str(uuid.uuid4()), "msg_type": "coord_status"}, show_wire)
+
+
+# ---------------------------------------------------------------- Milestone 5: transactions
+# Outcomes the client can report. Only COMMITTED and ABORTED come from the
+# gateway; the others describe what the CLIENT knows when it has no decision.
+TXN_COMMITTED = "COMMITTED"      # gateway: every member applied the update
+TXN_ABORTED = "ABORTED"          # gateway: nothing was applied
+TXN_REJECTED = "REJECTED"        # gateway refused before doing any work (bad input, no lock, old gateway)
+TXN_UNCERTAIN = "UNCERTAIN"      # sent, no valid reply: it may or may not have committed
+TXN_NOT_SENT = "NOT_SENT"        # could not connect: the gateway never saw it
+TXN_INVALID = "INVALID"          # a reply arrived but breaks the contract (wrong txn_id, missing fields)
+
+# Error types the gateway returns BEFORE it changes anything (gateway.py,
+# coordinator.handle_update). Any other error could come mid-commit.
+SAFE_REJECT_ERRORS = {"invalid_request", "invalid_json", "lock_unavailable"}
+RETRYABLE_OUTCOMES = {TXN_UNCERTAIN, TXN_NOT_SENT}
+
+
+def new_txn_id():
+    """A globally unique transaction id chosen by the client (kept across retries)."""
+    return f"txn-{uuid.uuid4()}"
+
+
+def build_txn_request(doc_id, title, body, txn_id):
+    """Build one txn_update request, or None if the input is invalid.
+
+    Each attempt gets a NEW request_id (one per TCP exchange) but the SAME
+    txn_id, which is what the gateway deduplicates on.
+    """
+    if type(doc_id) is not int or doc_id < 0:
+        log.error("Document ID must be a non-negative integer.")
+        return None
+    if not isinstance(title, str) or not title.strip():
+        log.error("Document title cannot be empty.")
+        return None
+    if not isinstance(body, str) or not body.strip():
+        log.error("Document body cannot be empty.")
+        return None
+    if not isinstance(txn_id, str) or not txn_id.strip():
+        log.error("Transaction ID cannot be empty.")
+        return None
+    return {
+        "request_id": str(uuid.uuid4()),
+        "msg_type": "txn_update",
+        "txn_id": txn_id.strip(),
+        "doc": {"doc_id": doc_id, "title": title.strip(), "body": body.strip()},
+    }
+
+
+def send_transaction(doc_id, title, body, txn_id, show_wire=False, timeout=None):
+    """Send ONE transaction attempt. Returns (request, reply-or-client_failure)."""
+    request = build_txn_request(doc_id, title, body, txn_id)
+    if request is None:
+        return None, None
+    timeout = TXN_TIMEOUT_SECONDS if timeout is None else timeout
+    return request, exchange_message(request, show_wire, report_failure=True, timeout=timeout)
+
+
+def classify_txn(response, txn_id):
+    """Turn one reply into an outcome. Never infer a commit the gateway did not state."""
+    if response is None:
+        return TXN_INVALID
+    if is_client_failure(response):
+        return TXN_NOT_SENT if response["_client_failure"] == FAILURE_NOT_SENT else TXN_UNCERTAIN
+    if not isinstance(response, dict):
+        return TXN_INVALID
+    if "error" in response and response.get("msg_type") != "txn_result":
+        return TXN_REJECTED if response.get("error_type") in SAFE_REJECT_ERRORS else TXN_UNCERTAIN
+    if response.get("msg_type") != "txn_result":
+        return TXN_INVALID
+    if response.get("txn_id") != txn_id:
+        return TXN_INVALID
+    outcome = response.get("outcome")
+    if outcome == "committed":
+        update_id = response.get("update_id")
+        return TXN_COMMITTED if type(update_id) is int and update_id >= 1 else TXN_INVALID
+    if outcome == "aborted":
+        return TXN_ABORTED
+    return TXN_INVALID
+
+
+def run_transaction(doc_id, title, body, txn_id=None, retries=2, backoff_seconds=1.0,
+                    show_wire=False, timeout=None):
+    """Run a transaction with SAFE retries and return a record of every attempt.
+
+    Retries happen only when the outcome is UNCERTAIN or NOT_SENT, and always
+    with the same txn_id, so a reply lost after a commit is answered by the
+    gateway's stored result (duplicate=true) instead of a second update.
+    """
+    txn_id = txn_id or new_txn_id()
+    record = {"txn_id": txn_id, "doc_id": doc_id, "attempts": [],
+              "outcome": None, "response": None, "started_at_utc": utc_now()}
+    if type(retries) is not int or retries < 0:
+        log.error("Retries must be a non-negative integer.")
+        record["outcome"] = TXN_INVALID
+        return record
+    for attempt in range(1, retries + 2):
+        request, response = send_transaction(doc_id, title, body, txn_id, show_wire, timeout)
+        if request is None:
+            record["outcome"] = TXN_INVALID
+            record["input_error"] = True
+            return record
+        outcome = classify_txn(response, txn_id)
+        log.info("TXN %s attempt=%d request_id=%s outcome=%s", txn_id, attempt,
+                 request["request_id"], outcome)
+        record["attempts"].append({"attempt": attempt, "request_id": request["request_id"],
+                                   "at_utc": utc_now(), "outcome": outcome, "response": response})
+        record["outcome"], record["response"] = outcome, response
+        if outcome not in RETRYABLE_OUTCOMES or attempt > retries:
+            break
+        delay = backoff_seconds * attempt
+        print(f"Transaction {txn_id}: {outcome} on attempt {attempt}; "
+              f"retrying with the same txn_id in {delay:g}s...")
+        time.sleep(delay)
+    # A later "not applied" answer cannot cancel an earlier attempt whose reply
+    # was lost: that attempt may have committed. Only a txn_result (which the
+    # gateway looks up by txn_id) can settle it.
+    earlier_uncertain = any(a["outcome"] == TXN_UNCERTAIN for a in record["attempts"][:-1])
+    if earlier_uncertain and record["outcome"] in (TXN_REJECTED, TXN_NOT_SENT):
+        record["outcome"] = TXN_UNCERTAIN
+        record["note"] = "an earlier attempt was sent without a reply; its outcome is unknown"
+    return record
+
+
+def display_txn_result(record):
+    """Explain the final outcome of a transaction to the user."""
+    if not record:
+        return
+    outcome, response = record.get("outcome"), record.get("response") or {}
+    print("\nTransaction Result")
+    print("------------------")
+    print("Transaction ID:", record.get("txn_id"))
+    print("Attempts:", len(record.get("attempts", [])))
+    print("Outcome:", outcome)
+    if outcome == TXN_COMMITTED:
+        print("Update ID:", response.get("update_id"))
+        if response.get("duplicate"):
+            print("Duplicate: YES - the gateway had already committed this txn_id; "
+                  "it returned the stored result and applied nothing new.")
+        display_members(response.get("shards"), "Index shards")
+        display_members(response.get("replicas"), "Replicas")
+        print("\nAll members synchronized:", "YES" if response.get("in_sync") else "NO")
+        if response.get("in_sync") is False:
+            print("Committed, but some members have not acknowledged yet; "
+                  "the gateway repairs them by replaying missed updates.")
+    elif outcome == TXN_ABORTED:
+        print("Reason:", response.get("reason", "not given"))
+        if response.get("duplicate"):
+            print("Duplicate: YES - this txn_id was already decided as aborted.")
+        print("Nothing was applied. Send a NEW transaction (new txn_id) to try again.")
+    elif outcome == TXN_REJECTED:
+        print(f"Gateway refused it before changing anything "
+              f"({response.get('error_type')}): {response.get('error')}")
+        if response.get("error_type") == "invalid_request" and "query" in str(response.get("error", "")):
+            print("This gateway does not support 'txn_update' yet (it treated it as a search).")
+    elif outcome == TXN_UNCERTAIN:
+        print("No valid reply. The gateway MAY have committed this transaction.")
+        print("Do NOT assume it failed. Retry with the same id to learn the outcome:")
+        print(f"  python client/client.py --txn {record.get('doc_id')} \"<title>\" \"<body>\" "
+              f"--txn-id {record.get('txn_id')}")
+    elif outcome == TXN_NOT_SENT:
+        print("The gateway could not be reached, so nothing was sent or applied.")
+    else:
+        print("The reply did not match the transaction contract; see logs/client.log.")
+    votes = response.get("votes") if isinstance(response, dict) else None
+    if isinstance(votes, dict) and votes:
+        print("Prepare votes:", ", ".join(f"{k}={v}" for k, v in sorted(votes.items())))
+
+
+def txn_exit_code(outcome):
+    """0 committed, 2 definitely not applied (aborted/rejected/not sent), 3 uncertain, 1 other."""
+    if outcome == TXN_COMMITTED:
+        return 0
+    if outcome in (TXN_ABORTED, TXN_REJECTED, TXN_NOT_SENT):
+        return 2
+    if outcome == TXN_UNCERTAIN:
+        return 3
+    return 1
 
 
 def display_coord_status(response):
@@ -463,6 +686,223 @@ def observe_leader_change(seconds, evidence_file=None, poll_seconds=1.0):
     return 0 if passed else 1
 
 
+# ---------------------------------------------------------------- Milestone 5: fault-tolerance demos
+SHARD_PORTS = ("8001", "8002", "8003")
+
+
+def restart_command(port):
+    """The command a person runs to bring a stopped member back."""
+    script = "index_node/index_node.py" if str(port) in SHARD_PORTS else "replica/replica.py"
+    return f"python {script} {port}"
+
+
+def wait_for_status(predicate, seconds, poll_seconds=1.0):
+    """Poll the gateway's status until predicate(summary) is true or time runs out.
+
+    Returns (status, summary, elapsed_seconds, matched).
+    """
+    start = time.monotonic()
+    status, summary = None, status_summary(None)
+    while True:
+        status = send_status()
+        summary = status_summary(status)
+        elapsed = time.monotonic() - start
+        if predicate(summary):
+            return status, summary, elapsed, True
+        if elapsed >= seconds:
+            return status, summary, elapsed, False
+        time.sleep(poll_seconds)
+
+
+def demo_token(prefix):
+    """A word that appears in no document, so a search proves where a write landed."""
+    return f"{prefix}{uuid.uuid4().hex[:8]}"
+
+
+def print_checks(checks):
+    print("\nClient verification:")
+    for name, value in checks.items():
+        print(f"  {name}: {'PASS' if value else 'FAIL'}")
+
+
+def demo_failover(query, doc_id=16, wait_seconds=60, poll_seconds=1.0,
+                  evidence_file=None, show_wire=False):
+    """M5 failure scenario, observed from the client.
+
+    1. all 6 members up; baseline search
+    2. a PERSON stops one member in another terminal; the client waits until
+       the gateway's status reports it down (fault detection)
+    3. the same search must still return the baseline documents, served by a
+       replica for the dead shard's partition (failover)
+    4. a transaction during the failure must get a definite answer; if ABORTED
+       it must leave no trace, if COMMITTED it must be searchable
+    The client never kills a process itself.
+    """
+    if not isinstance(query, str) or not query.strip():
+        log.error("Search query cannot be empty.")
+        return 1
+    if type(doc_id) is not int or doc_id < 0 or wait_seconds <= 0:
+        log.error("Document ID must be a non-negative integer and the wait time positive.")
+        return 1
+    query = query.strip()
+    record = {"scenario": "m5_failover", "captured_at_utc": utc_now(), "gateway": f"{HOST}:{PORT}",
+              "query": query, "checks": {},
+              "limitations": "Client-observed evidence. The person running the demo stops the node; "
+                             "pair with gateway logs showing the failover and the abort/commit decision."}
+
+    print(f"\nM5 failover demo: search '{query}' before and after a node failure")
+    status = send_status()
+    before = status_summary(status)
+    record["baseline_status"] = status
+    record["checks"]["baseline_all_members_up"] = before["valid"] and not before["down"]
+    if not record["checks"]["baseline_all_members_up"]:
+        print("Start every service first (scripts/run_all) - some members are already down:",
+              before["down"] or "status unavailable")
+        print_checks(record["checks"])
+        write_evidence(evidence_file, record)
+        return 1
+
+    baseline = send_request(query, show_wire)
+    base = search_health(baseline)
+    record["baseline_search"] = baseline
+    record["checks"]["baseline_search_ok"] = base["ok"] and bool(base["doc_ids"])
+    print("Baseline results (doc ids):", base["doc_ids"])
+
+    print(f"\nNow stop ONE index shard in another window (for example close the 'shard 8002'")
+    print(f"window, or press Ctrl+C in it). Waiting up to {wait_seconds:g}s for the gateway to detect it...")
+    status, during, elapsed, detected = wait_for_status(lambda s: s["valid"] and bool(s["down"]),
+                                                        wait_seconds, poll_seconds)
+    record["failure_status"] = status
+    record["failed_members"] = during["down"]
+    record["detected_after_seconds"] = round(elapsed, 2)
+    record["checks"]["fault_detected"] = detected
+    if not detected:
+        print("No member was reported down. Stop a node and run the demo again.")
+        print_checks(record["checks"])
+        write_evidence(evidence_file, record)
+        return 1
+    print(f"Fault detected after {elapsed:.1f}s: member(s) down = {', '.join(during['down'])}")
+
+    after = send_request(query, show_wire)
+    now = search_health(after)
+    record["search_during_failure"] = after
+    display_results(after)
+    record["checks"]["search_available_during_failure"] = now["ok"]
+    record["checks"]["results_match_baseline"] = now["ok"] and sorted(map(str, now["doc_ids"])) \
+        == sorted(map(str, base["doc_ids"]))
+    record["checks"]["replica_served_failed_partition"] = bool(now["failover_partitions"])
+    record["checks"]["gateway_reports_not_degraded"] = now["degraded"] is False
+    if not now["served_by"]:
+        print("Note: the gateway sent no 'served_by' field, so replica failover cannot be shown.")
+
+    token = demo_token("m5fail")
+    print(f"\nSending a transaction for doc {doc_id} while {', '.join(during['down'])} is down...")
+    txn = run_transaction(doc_id, "M5 failover transaction",
+                          f"Written while a member was down {token}", retries=1, show_wire=show_wire)
+    display_txn_result(txn)
+    record["transaction"] = txn
+    record["checks"]["txn_outcome_definite"] = txn["outcome"] in (TXN_COMMITTED, TXN_ABORTED)
+    probe = search_health(send_request(token))
+    status_after = send_status()
+    record["status_after_txn"] = status_after
+    if txn["outcome"] == TXN_ABORTED:
+        later = status_summary(status_after)
+        same = {p: d for p, d in later["replica_digests"].items() if p in before["replica_digests"]}
+        record["checks"]["aborted_txn_left_no_trace"] = probe["ok"] and not probe["doc_ids"] \
+            and bool(same) and all(before["replica_digests"][p] == d for p, d in same.items())
+    elif txn["outcome"] == TXN_COMMITTED:
+        record["checks"]["committed_txn_is_searchable"] = probe["ok"] and doc_id in probe["doc_ids"]
+
+    passed = all(record["checks"].values())
+    record["client_verification_passed"] = passed
+    print_checks(record["checks"])
+    print("Leave the node stopped and run --demo-recovery next to show recovery."
+          if passed else "RESULT: not verified. Inspect logs/gateway.log and the node logs.")
+    write_evidence(evidence_file, record)
+    return 0 if passed else 1
+
+
+def demo_recovery(doc_id, wait_seconds=90, poll_seconds=1.0, evidence_file=None, show_wire=False):
+    """M5 recovery, observed from the client (run after --demo-failover).
+
+    1. a member is down or behind; a PERSON restarts it
+    2. the client waits until the gateway reports all 6 members up again
+    3. a NEW transaction commits on all members and is searchable
+    4. retrying the SAME txn_id returns the stored result (duplicate) with the
+       same update_id, which shows that a retry cannot apply an update twice
+    5. final status: all members in sync
+    """
+    if type(doc_id) is not int or doc_id < 0 or wait_seconds <= 0:
+        log.error("Document ID must be a non-negative integer and the wait time positive.")
+        return 1
+    record = {"scenario": "m5_recovery", "captured_at_utc": utc_now(), "gateway": f"{HOST}:{PORT}",
+              "document_id": doc_id, "checks": {},
+              "limitations": "Client-observed evidence. The person running the demo restarts the node; "
+                             "pair with gateway logs showing the replay of missed updates."}
+    status = send_status()
+    start = status_summary(status)
+    record["start_status"] = status
+    record["checks"]["failure_present_at_start"] = start["valid"] and bool(start["down"] or start["behind"])
+    print(f"\nM5 recovery demo for doc {doc_id}")
+    if start["down"]:
+        print("Members down:", ", ".join(start["down"]))
+        print("Restart them now in another window:")
+        for port in start["down"]:
+            print("  " + restart_command(port))
+    elif not record["checks"]["failure_present_at_start"]:
+        print("No member is down or behind. Run --demo-failover first (and leave the node stopped).")
+
+    print(f"Waiting up to {wait_seconds:g}s for all 6 members to answer...")
+    status, up, elapsed, recovered = wait_for_status(lambda s: s["valid"] and not s["down"],
+                                                     wait_seconds, poll_seconds)
+    record["status_after_restart"] = status
+    record["recovered_after_seconds"] = round(elapsed, 2)
+    record["members_behind_before_write"] = up["behind"]
+    record["checks"]["all_members_up_again"] = recovered
+    if not recovered:
+        print("Some members are still down:", ", ".join(up["down"]) or "status unavailable")
+        print_checks(record["checks"])
+        write_evidence(evidence_file, record)
+        return 1
+    print(f"All members answer again after {elapsed:.1f}s.",
+          f"Behind (still missing updates): {', '.join(up['behind'])}" if up["behind"] else "None are behind.")
+
+    token = demo_token("m5rec")
+    title, body = "M5 recovery transaction", f"Committed after recovery {token}"
+    txn = run_transaction(doc_id, title, body, show_wire=show_wire)
+    display_txn_result(txn)
+    record["transaction"] = txn
+    response = txn.get("response") or {}
+    record["checks"]["txn_committed_after_recovery"] = txn["outcome"] == TXN_COMMITTED
+    record["checks"]["txn_all_members_in_sync"] = response.get("in_sync") is True
+
+    print(f"\nRetrying the SAME txn_id {txn['txn_id']} to show it is not applied twice...")
+    retry = run_transaction(doc_id, title, body, txn_id=txn["txn_id"], retries=0, show_wire=show_wire)
+    display_txn_result(retry)
+    record["duplicate_retry"] = retry
+    again = retry.get("response") or {}
+    record["checks"]["retry_returns_same_update_id"] = retry["outcome"] == TXN_COMMITTED \
+        and again.get("duplicate") is True and again.get("update_id") == response.get("update_id")
+
+    probe = search_health(send_request(token))
+    record["search_for_new_doc"] = probe
+    record["checks"]["committed_doc_searchable"] = probe["ok"] and doc_id in probe["doc_ids"]
+
+    final = send_status()
+    end = status_summary(final)
+    record["final_status"] = final
+    record["checks"]["final_all_in_sync"] = end["in_sync"] and not end["down"] and not end["behind"]
+    display_status(final)
+
+    passed = all(record["checks"].values())
+    record["client_verification_passed"] = passed
+    print_checks(record["checks"])
+    if not passed:
+        print("RESULT: not verified. Inspect logs/gateway.log and the restarted node's log.")
+    write_evidence(evidence_file, record)
+    return 0 if passed else 1
+
+
 def display_error(response):
     """Print errors returned by the gateway. True if one was present."""
     if response is None:
@@ -493,6 +933,40 @@ def display_results(response):
         print(f"{number}. {result.get('title', 'Untitled')}")
         print(f"   Document ID: {result.get('doc_id', 'Unknown')}")
         print(f"   Score: {result.get('score', 0)}")
+    display_search_health(response)
+
+
+def search_health(response):
+    """M5: read the optional failover fields of a search reply.
+
+    served_by maps partition k (doc_id % 3) to the node that answered it, for
+    example {"1": "replica-8011"} when shard 8002 was down. degraded=True means
+    some partition had no live shard or replica, so results may be incomplete.
+    Gateways without these fields give served_by={} and degraded=None.
+    """
+    if not isinstance(response, dict) or not isinstance(response.get("results"), list) \
+            or "error" in response:
+        return {"ok": False, "doc_ids": [], "degraded": None, "served_by": {}, "failover_partitions": []}
+    served_by = response.get("served_by") if isinstance(response.get("served_by"), dict) else {}
+    degraded = response.get("degraded") if isinstance(response.get("degraded"), bool) else None
+    failover = sorted(k for k, node in served_by.items()
+                      if isinstance(node, str) and node.startswith("replica"))
+    doc_ids = [r.get("doc_id") for r in response["results"] if isinstance(r, dict)]
+    return {"ok": True, "doc_ids": doc_ids, "degraded": degraded, "served_by": served_by,
+            "failover_partitions": failover}
+
+
+def display_search_health(response):
+    """Print which node served each partition and warn about incomplete results."""
+    health = search_health(response)
+    if health["served_by"]:
+        print("\nServed by (partition = doc_id % 3):")
+        for k, node in sorted(health["served_by"].items()):
+            note = "  <- failover to a full replica" if k in health["failover_partitions"] else ""
+            print(f"  partition {k}: {node}{note}")
+    if health["degraded"]:
+        print("WARNING: degraded search - a partition had no live shard or replica; "
+              "results may be incomplete.")
 
 
 def display_members(members, heading):
@@ -547,6 +1021,49 @@ def display_status(response):
     display_members(response.get("shards"), "Index shards")
     display_members(response.get("replicas"), "Replicas")
     print("\nAll members synchronized:", "YES" if response.get("in_sync") else "NO")
+    summary = status_summary(response)
+    if summary["down"]:
+        print("Members down (fault detected):", ", ".join(summary["down"]))
+    if summary["behind"]:
+        print(f"Members behind (next_update_id below {summary['expected_next']}, "
+              f"waiting for replay):", ", ".join(summary["behind"]))
+
+
+def status_summary(status):
+    """M5: which members are down or behind, from a status_result reply.
+
+    "behind" means a live member whose next_update_id is lower than the highest
+    one reported, i.e. it missed updates (usually after a restart).
+    """
+    summary = {"valid": False, "down": [], "behind": [], "up": [], "expected_next": None,
+               "in_sync": False, "replica_digests": {}}
+    if not isinstance(status, dict) or status.get("msg_type") != "status_result":
+        return summary
+    members = {}
+    for group in ("shards", "replicas"):
+        if isinstance(status.get(group), dict):
+            members.update(status[group])
+    if len(members) != 6:
+        return summary
+    summary["valid"] = True
+    summary["in_sync"] = status.get("in_sync") is True
+    cursors = {}
+    for port, info in members.items():
+        if not isinstance(info, dict) or info.get("status") != "ack":
+            summary["down"].append(str(port))
+            continue
+        summary["up"].append(str(port))
+        if type(info.get("next_update_id")) is int:
+            cursors[str(port)] = info["next_update_id"]
+    if cursors:
+        summary["expected_next"] = max(cursors.values())
+        summary["behind"] = sorted(p for p, n in cursors.items() if n < summary["expected_next"])
+    summary["down"].sort()
+    summary["up"].sort()
+    for port, info in (status.get("replicas") or {}).items():
+        if isinstance(info, dict) and info.get("status") == "ack":
+            summary["replica_digests"][str(port)] = info.get("digest")
+    return summary
 
 
 def path_text(path, owner):
@@ -590,7 +1107,7 @@ def display_p2p_ring(response):
 def interactive_menu(show_wire=False):
     """Give the user access to search, update, and status in one client."""
     print("===============================")
-    print(" Distributed Search Engine M4")
+    print(" Distributed Search Engine M5")
     print("===============================")
 
     while True:
@@ -603,8 +1120,11 @@ def interactive_menu(show_wire=False):
         print("7. Demonstrate conflicting document updates (M4)")
         print("8. Observe leader replacement (M4; crash the leader from another terminal)")
         print("9. Exit")
+        print("10. Run a document transaction with safe retry (M5)")
+        print("11. Demonstrate search failover (M5; stop one shard when asked)")
+        print("12. Demonstrate recovery (M5; restart the stopped node when asked)")
         try:
-            choice = input("Choose an option (1-9): ").strip()
+            choice = input("Choose an option (1-12): ").strip()
             if choice == "1":
                 display_results(send_request(input("Enter a search query: "), show_wire))
             elif choice == "2":
@@ -642,8 +1162,26 @@ def interactive_menu(show_wire=False):
             elif choice == "9":
                 print("Client exited.")
                 break
+            elif choice == "10":
+                try:
+                    doc_id = int(input("Enter document ID (integer): ").strip())
+                except ValueError:
+                    log.error("Document ID must be an integer.")
+                    continue
+                title = input("Enter document title: ")
+                body = input("Enter document body: ")
+                display_txn_result(run_transaction(doc_id, title, body, show_wire=show_wire))
+            elif choice == "11":
+                demo_failover(input("Enter a search query: "), show_wire=show_wire)
+            elif choice == "12":
+                try:
+                    doc_id = int(input("Enter document ID to write after recovery: ").strip())
+                except ValueError:
+                    log.error("Document ID must be an integer.")
+                    continue
+                demo_recovery(doc_id, show_wire=show_wire)
             else:
-                print("Invalid option; choose 1 through 9.")
+                print("Invalid option; choose 1 through 12.")
         except (EOFError, KeyboardInterrupt):
             print("\nClient exited.")
             break
@@ -651,7 +1189,7 @@ def interactive_menu(show_wire=False):
 
 def main():
     global HOST, PORT
-    parser = argparse.ArgumentParser(description="Distributed search engine Milestone 4 client")
+    parser = argparse.ArgumentParser(description="Distributed search engine Milestone 5 client")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--search", metavar="QUERY", help="submit one search query and exit")
     action.add_argument("--update", nargs=3, metavar=("DOC_ID", "TITLE", "BODY"),
@@ -664,8 +1202,25 @@ def main():
                         help="launch two independent clients to update the same document")
     action.add_argument("--observe-leader", type=float, metavar="SECONDS",
                         help="watch for a leader change (crash the leader from another terminal), then check search still works")
+    action.add_argument("--txn", nargs=3, metavar=("DOC_ID", "TITLE", "BODY"),
+                        help="M5: run one document transaction (commit/abort) with safe retry")
+    action.add_argument("--demo-failover", metavar="QUERY",
+                        help="M5: search, wait for a node to be stopped, check failover, try a transaction")
+    action.add_argument("--demo-recovery", type=int, metavar="DOC_ID",
+                        help="M5: wait for the stopped node to return, commit a transaction, retry it")
+    parser.add_argument("--txn-id", metavar="ID",
+                        help="M5: reuse this transaction id (to learn the outcome of an UNCERTAIN transaction)")
+    parser.add_argument("--retries", type=int, default=2,
+                        help="M5: extra attempts after an UNCERTAIN/NOT_SENT outcome (default: 2)")
+    parser.add_argument("--timeout", type=float, metavar="SECONDS",
+                        help=f"M5: seconds to wait for a transaction reply (default: {TXN_TIMEOUT_SECONDS})")
+    parser.add_argument("--wait", type=float, metavar="SECONDS",
+                        help="M5 demos: how long to wait for the failure/recovery (default: 60 / 90)")
+    parser.add_argument("--demo-doc-id", type=int, default=16,
+                        help="M5 --demo-failover: document written during the failure (default: 16)")
     parser.add_argument("--evidence-file", metavar="PATH",
-                        help="save actual client-observed conflict/failover evidence as JSON")
+                        help="save actual client-observed evidence as JSON "
+                             "(--demo-conflict, --observe-leader, --txn, --demo-failover, --demo-recovery)")
     parser.add_argument("--result-json", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--gateway-host", default=HOST, help="gateway host (default: 127.0.0.1)")
     parser.add_argument("--gateway-port", type=int, default=PORT, help="gateway TCP port (default: 8000)")
@@ -676,8 +1231,19 @@ def main():
     if not (1 <= PORT <= 65535):
         parser.error("--gateway-port must be between 1 and 65535")
 
-    if args.evidence_file and args.demo_conflict is None and args.observe_leader is None:
-        parser.error("--evidence-file requires --demo-conflict or --observe-leader")
+    evidence_modes = (args.demo_conflict, args.observe_leader, args.txn,
+                      args.demo_failover, args.demo_recovery)
+    if args.evidence_file and all(mode is None for mode in evidence_modes):
+        parser.error("--evidence-file requires --demo-conflict, --observe-leader, --txn, "
+                     "--demo-failover or --demo-recovery")
+    if args.txn_id is not None and args.txn is None:
+        parser.error("--txn-id requires --txn")
+    if args.retries < 0:
+        parser.error("--retries must be 0 or more")
+    if args.timeout is not None and args.timeout <= 0:
+        parser.error("--timeout must be greater than zero")
+    if args.wait is not None and args.wait <= 0:
+        parser.error("--wait must be greater than zero")
     if args.result_json and args.update is None:
         parser.error("--result-json requires --update")
     if args.search is not None:
@@ -715,6 +1281,24 @@ def main():
         return demo_conflicting_updates(args.demo_conflict, args.show_wire, args.evidence_file)
     if args.observe_leader is not None:
         return observe_leader_change(args.observe_leader, args.evidence_file)
+    if args.txn is not None:
+        try:
+            doc_id = int(args.txn[0])
+        except ValueError:
+            parser.error("DOC_ID must be an integer")
+        record = run_transaction(doc_id, args.txn[1], args.txn[2], txn_id=args.txn_id,
+                                 retries=args.retries, show_wire=args.show_wire, timeout=args.timeout)
+        display_txn_result(record)
+        if args.evidence_file:
+            write_evidence(args.evidence_file, dict(record, scenario="m5_transaction",
+                                                    gateway=f"{HOST}:{PORT}"))
+        return txn_exit_code(record["outcome"])
+    if args.demo_failover is not None:
+        return demo_failover(args.demo_failover, args.demo_doc_id, args.wait or 60,
+                             evidence_file=args.evidence_file, show_wire=args.show_wire)
+    if args.demo_recovery is not None:
+        return demo_recovery(args.demo_recovery, args.wait or 90,
+                             evidence_file=args.evidence_file, show_wire=args.show_wire)
     interactive_menu(args.show_wire)
     return 0
 
