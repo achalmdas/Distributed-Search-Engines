@@ -12,14 +12,16 @@ Starts real peer processes (python3 p2p/peer.py) on ports 9101-9105 and checks:
   7. a peer crashes (killed): the ring repairs itself and replicas keep the data available
   8. a joining peer with an id that is already taken is refused
   9. a document added or edited through the client (gateway) reaches the overlay
+     (the 3 index shards run from section 4b on, because updates take the M4 lock)
 
-Run from the repository root with nothing running on ports 8000 and 9101-9109:
+Run from the repository root with nothing running on ports 8000-8003 and 9101-9109:
     python3 tests/test_p2p.py
 """
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from collections import Counter
 
@@ -30,6 +32,7 @@ from p2p.peer import RING, hash_id, in_range, peer_id_for, tokenize
 
 HOST = "127.0.0.1"
 PEER_PY = os.path.join(ROOT, "p2p", "peer.py")
+SHARD_PORTS = (8001, 8002, 8003)
 DOCS = json.load(open(os.path.join(ROOT, "index_node", "data", "documents.json"), encoding="utf-8"))
 procs = {}
 failures = 0
@@ -122,6 +125,11 @@ def expected_search(query):
     return sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
 
 
+def shards_agree_on_leader():
+    leaders = {request_reply(HOST, p, make_message("coord_status"), 2).get("leader") for p in SHARD_PORTS}
+    return len(leaders) == 1 and None not in leaders
+
+
 def search_matches(port, query):
     r = ask(port, "search", query=query)
     return [(d["doc_id"], d["score"]) for d in r["results"]] == expected_search(query)
@@ -185,7 +193,16 @@ def main():
               f"document 3 was discovered at peer {d['owner']['port']}")
 
         print("\n=== 4b. The normal client can use the overlay through the gateway")
+        # Since Milestone 4 a document update (section 9) needs the distributed lock,
+        # which the elected index shard provides, so the shards run before the gateway.
+        for shard in SHARD_PORTS:
+            procs[shard] = subprocess.Popen([sys.executable, os.path.join(ROOT, "index_node", "index_node.py"),
+                                             str(shard)], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+        check(wait_for(shards_agree_on_leader, timeout=20),
+              "the 3 index shards are up and agree on a leader (they provide the update lock)")
+        wal = os.path.join(tempfile.mkdtemp(prefix="p2p-wal-"), "gateway_wal.jsonl")
         gw = subprocess.Popen([sys.executable, os.path.join(ROOT, "gateway", "gateway.py")],
+                              env=dict(os.environ, GATEWAY_WAL_PATH=wal),
                               stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
         procs[8000] = gw
         time.sleep(1.5)

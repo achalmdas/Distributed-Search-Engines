@@ -48,17 +48,32 @@ Stop `run_all` and `run_p2p` first. The test and the demo use ports 9101-9105.
 | 26 | Guided demo | `python3 scripts/p2p_demo.py` | Walks through start, publish, lookup, discovery, join, leave and crash with log excerpts |
 
 
+## Milestone 4: coordination (logical clocks, leader election, mutual exclusion)
+
+Stop `run_all` first for test 27; it starts its own index nodes and gateway on ports 8000-8003.
+
+| # | Test | How | Expected result |
+|---|------|-----|-----------------|
+| 27 | Full coordination test | `python3 tests/test_coordination.py` | Ends with `ALL COORDINATION TESTS PASSED` (Lamport rules, Bully election, lock with and without contention, leader crash and return, event ordering) |
+| 28 | Client M4 unit tests | `python3 tests/test_client_m4.py` | 14 tests pass |
+| 29 | Leader and lock status | Start `run_all`, then `python3 scripts/coord_cli.py status` or `python3 client/client.py --coord-status` | All 3 index nodes agree on the leader (index-8003), with its term, each node's Lamport clock and the lock owner/queue |
+| 30 | Mutual exclusion | `python3 scripts/coord_cli.py race`, then `python3 scripts/coord_cli.py race --unsafe` | With the lock every write is in `shared/search_stats.json`; without it some writes are lost |
+| 31 | Conflicting document updates | `python3 client/client.py --demo-conflict 16` | Two clients update doc 16 at once; the updates get different update IDs, run one at a time under the lock, and all six members end caught up |
+| 32 | Leader failure | `python3 client/client.py --observe-leader 60` in one terminal, `python3 scripts/coord_cli.py crash-leader` in another | The client reports the leader change (index-8003 -> index-8002, higher term) and a search still works |
+| 33 | Events in Lamport order | `python3 scripts/coord_cli.py events --last 30` | Log lines of all index nodes merged in logical-clock order |
+| 34 | Guided demo | `python3 scripts/coord_demo.py` (add `--pause` for recording; stop `run_all` first) | Walks through election, timestamps, the lock, the race without the lock, leader failure and return |
+
 ## Milestone 5: transactions, durable gateway log, failover
 
 Stop `run_all` first. The test starts its own services and keeps the gateway's durable log in a temporary file, so `logs/gateway_wal.jsonl` is not touched.
 
 | # | Test | How | Expected result |
 |---|------|-----|-----------------|
-| 27 | Full M5 gateway test | `python3 tests/test_txn_m5.py` | Ends with `ALL M5 TRANSACTION TESTS PASSED` (about a minute) |
-| 28 | Transaction commits | Test section 2, or `python3 client/client.py --txn 16 "Raft" "Leader election and log replication"` | `Outcome: COMMITTED`, all 6 prepare votes `yes`, all members synchronized |
-| 29 | Safe retry | Test section 3, or rerun the same command with `--txn-id <printed id>` | `Duplicate: YES`, same update ID, no digest changes |
-| 30 | Abort during a failure | Test section 5, or stop shard 8002 and send a transaction | `Outcome: ABORTED`, `Reason: members not ready: 8002`, nothing applied anywhere, search still answers through a replica |
-| 31 | Recovery | Test section 7: restart 8002, send a transaction | The prepare phase replays the updates 8002 missed, then the transaction commits on all 6 members |
-| 32 | Gateway restart keeps its log | Test section 8 | Old txn_ids are still deduplicated, and a replica restarted afterwards is replayed updates from before the gateway restart |
-| 33 | In-doubt commit | Test section 9 | A commit record written just before a gateway crash is finished when the client retries |
-| 34 | Client demos | Test section 10, or `--demo-failover` then `--demo-recovery` (see `docs/M5_CLIENT_INTEGRATION.md`) | Every client check prints PASS |
+| 35 | Full M5 gateway test | `python3 tests/test_txn_m5.py` | Ends with `ALL M5 TRANSACTION TESTS PASSED` (about a minute) |
+| 36 | Transaction commits | Test section 2, or `python3 client/client.py --txn 16 "Raft" "Leader election and log replication"` | `Outcome: COMMITTED`, all 6 prepare votes `yes`, all members synchronized |
+| 37 | Safe retry | Test section 3, or rerun the same command with `--txn-id <printed id>` | `Duplicate: YES`, same update ID, no digest changes |
+| 38 | Abort during a failure | Test section 5, or stop shard 8002 and send a transaction | `Outcome: ABORTED`, `Reason: members not ready: 8002`, nothing applied anywhere, search still answers through a replica |
+| 39 | Recovery | Test section 7: restart 8002, send a transaction | The prepare phase replays the updates 8002 missed, then the transaction commits on all 6 members |
+| 40 | Gateway restart keeps its log | Test section 8 | Old txn_ids are still deduplicated, and a replica restarted afterwards is replayed updates from before the gateway restart |
+| 41 | In-doubt commit | Test section 9 | A commit record written just before a gateway crash is finished when the client retries |
+| 42 | Client demos | Test section 10, or `--demo-failover` then `--demo-recovery` (see `docs/M5_CLIENT_INTEGRATION.md`) | Every client check prints PASS |
