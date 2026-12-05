@@ -47,3 +47,18 @@ Stop `run_all` and `run_p2p` first. The test and the demo use ports 9101-9105.
 | 25 | Duplicate id refused | Start a peer with the id of a running peer (`--id`) | The new peer exits with code 1, ring unchanged |
 | 26 | Guided demo | `python3 scripts/p2p_demo.py` | Walks through start, publish, lookup, discovery, join, leave and crash with log excerpts |
 
+
+## Milestone 5: transactions, durable gateway log, failover
+
+Stop `run_all` first. The test starts its own services and keeps the gateway's durable log in a temporary file, so `logs/gateway_wal.jsonl` is not touched.
+
+| # | Test | How | Expected result |
+|---|------|-----|-----------------|
+| 27 | Full M5 gateway test | `python3 tests/test_txn_m5.py` | Ends with `ALL M5 TRANSACTION TESTS PASSED` (about a minute) |
+| 28 | Transaction commits | Test section 2, or `python3 client/client.py --txn 16 "Raft" "Leader election and log replication"` | `Outcome: COMMITTED`, all 6 prepare votes `yes`, all members synchronized |
+| 29 | Safe retry | Test section 3, or rerun the same command with `--txn-id <printed id>` | `Duplicate: YES`, same update ID, no digest changes |
+| 30 | Abort during a failure | Test section 5, or stop shard 8002 and send a transaction | `Outcome: ABORTED`, `Reason: members not ready: 8002`, nothing applied anywhere, search still answers through a replica |
+| 31 | Recovery | Test section 7: restart 8002, send a transaction | The prepare phase replays the updates 8002 missed, then the transaction commits on all 6 members |
+| 32 | Gateway restart keeps its log | Test section 8 | Old txn_ids are still deduplicated, and a replica restarted afterwards is replayed updates from before the gateway restart |
+| 33 | In-doubt commit | Test section 9 | A commit record written just before a gateway crash is finished when the client retries |
+| 34 | Client demos | Test section 10, or `--demo-failover` then `--demo-recovery` (see `docs/M5_CLIENT_INTEGRATION.md`) | Every client check prints PASS |

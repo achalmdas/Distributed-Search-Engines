@@ -12,7 +12,8 @@ client. Every received, forwarded, and returned message is logged.
 
 Run from the repository root:
 
-    python3 gateway/gateway.py
+    python3 gateway/gateway.py            # reloads logs/gateway_wal.jsonl (Milestone 5)
+    python3 gateway/gateway.py --fresh    # starts a new update history
 """
 
 import json
@@ -334,8 +335,9 @@ def handle_client(client_socket: socket.socket, client_address: tuple[str, int])
             if isinstance(raw_request.get("request_id"), str):
                 request_id = raw_request["request_id"]
 
-            if raw_request.get("msg_type") in ("update", "status"):
-                # Milestone 2: group communication; M4: updates hold the distributed lock
+            if raw_request.get("msg_type") in ("update", "status", "txn_update"):
+                # Milestone 2: group communication; M4: updates hold the distributed lock;
+                # M5: txn_update is an all-or-nothing transaction (two-phase commit)
                 response = coordinator.handle(raw_request, clock)
             elif raw_request.get("msg_type") in ("p2p_search", "p2p_ring"):
                 # Milestone 3: lookup and search through the peer-to-peer overlay
@@ -397,7 +399,11 @@ def handle_client(client_socket: socket.socket, client_address: tuple[str, int])
 
 def main() -> None:
     """Start the gateway and accept client connections until interrupted."""
-    # Continue update_ids past any live members' watermarks after a restart.
+    if "--fresh" in sys.argv[1:]:
+        # Milestone 5: forget the durable log of an earlier run (kept as .prev)
+        coordinator.start_fresh()
+    # Reload the durable log (M5) and continue update_ids past any live
+    # members' watermarks after a restart.
     coordinator.recover_from_members()
 
     server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
