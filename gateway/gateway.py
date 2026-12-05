@@ -37,6 +37,13 @@ INDEX_NODES = [
     ("127.0.0.1", 8003),
 ]
 
+# Milestone 5: replicas that answer for a shard that is down
+REPLICA_NODES = [
+    ("127.0.0.1", 8011),
+    ("127.0.0.1", 8012),
+    ("127.0.0.1", 8013),
+]
+
 SOCKET_TIMEOUT_SECONDS = 5
 MAX_MESSAGE_BYTES = 1_000_000
 
@@ -205,9 +212,10 @@ def query_all_index_nodes(request: dict[str, str]) -> dict[str, Any]:
 
     results = []
     threads = []
+    served_by = {}
     lock = threading.Lock()
 
-    def query_node(host, port):
+    def query_node(partition, host, port):
         try:
             response = query_index_node(
                 request,
@@ -217,6 +225,7 @@ def query_all_index_nodes(request: dict[str, str]) -> dict[str, Any]:
 
             with lock:
                 results.extend(response["results"])
+                served_by[str(partition)] = f"index-{port}"
 
         except Exception as error:
             log.error(
@@ -225,13 +234,56 @@ def query_all_index_nodes(request: dict[str, str]) -> dict[str, Any]:
                 port,
                 error
             )
+            read_from_replica(partition, port)
+
+    def read_from_replica(partition, shard_port):
+        for host, port in REPLICA_NODES:
+            try:
+                response = query_index_node(
+                    request,
+                    host,
+                    port
+                )
+
+            except Exception as error:
+                log.error(
+                    "FAILOVER replica %s:%d failed: %s",
+                    host,
+                    port,
+                    error
+                )
+                continue
+
+            # A replica holds every document, so keep only this shard's partition
+            own_results = [
+                result for result in response["results"]
+                if isinstance(result.get("doc_id"), int)
+                and result["doc_id"] % len(INDEX_NODES) == partition
+            ]
+
+            with lock:
+                results.extend(own_results)
+                served_by[str(partition)] = f"replica-{port}"
+
+            log.warning(
+                "FAILOVER partition %d: shard %d is down, served by replica %d",
+                partition,
+                shard_port,
+                port
+            )
+            return
+
+        log.error(
+            "FAILOVER partition %d: no shard or replica answered",
+            partition
+        )
 
     # Start all shard requests at approximately the same time
-    for host, port in INDEX_NODES:
+    for partition, (host, port) in enumerate(INDEX_NODES):
 
         thread = threading.Thread(
             target=query_node,
-            args=(host, port)
+            args=(partition, host, port)
         )
 
         thread.start()
@@ -250,7 +302,9 @@ def query_all_index_nodes(request: dict[str, str]) -> dict[str, Any]:
     # Return one combined response
     return {
         "request_id": request["request_id"],
-        "results": results[:10]
+        "results": results[:10],
+        "served_by": dict(sorted(served_by.items())),
+        "degraded": len(served_by) < len(INDEX_NODES),
     }
 
 
