@@ -70,10 +70,10 @@ Stop `run_all` first. The test starts its own services and keeps the gateway's d
 | # | Test | How | Expected result |
 |---|------|-----|-----------------|
 | 35 | Full M5 gateway test | `python3 tests/test_txn_m5.py` | Ends with `ALL M5 TRANSACTION TESTS PASSED` (about a minute) |
-| 36 | Transaction commits | Test section 2, or `python3 client/client.py --txn 16 "Raft" "Leader election and log replication"` | `Outcome: COMMITTED`, all 6 prepare votes `yes`, all members synchronized |
+| 36 | Transaction commits | Test section 2, or `python3 client/client.py --txn 16 "Raft" "Leader election and log replication"` | `Outcome: COMMITTED`, prepare votes `yes`, members synchronized |
 | 37 | Safe retry | Test section 3, or rerun the same command with `--txn-id <printed id>` | `Duplicate: YES`, same update ID, no digest changes |
-| 38 | Abort during a failure | Test section 5, or stop shard 8002 and send a transaction | `Outcome: ABORTED`, `Reason: members not ready: 8002`, nothing applied anywhere, search still answers through a replica |
-| 39 | Recovery | Test section 7: restart 8002, send a transaction | The prepare phase replays the updates 8002 missed, then the transaction commits on all 6 members |
+| 38 | Quorum vs owner-down | Test section 5: non-owner shard down still commits; owning shard down aborts | Commit with `in_sync: false` when a non-owner is down; abort when owner is down; search still answers through a replica |
+| 39 | Recovery | Test section 7: restart 8002, send a transaction | The prepare phase replays the updates 8002 missed, then the transaction commits |
 | 40 | Gateway restart keeps its log | Test section 8 | Old txn_ids are still deduplicated, and a replica restarted afterwards is replayed updates from before the gateway restart |
 | 41 | In-doubt commit | Test section 9 | A commit record written just before a gateway crash is finished when the client retries |
 | 42 | Client demos | Test section 10, or `--demo-failover` then `--demo-recovery` (see `docs/M5_CLIENT_INTEGRATION.md`) | Every client check prints PASS |

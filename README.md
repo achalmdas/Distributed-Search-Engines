@@ -12,7 +12,7 @@ CECS 327 - Introduction to Networks and Distributed Computing
 
 ## Project Overview
 
-This is a small distributed search engine. A client talks to a gateway (port 8000). For a search, the gateway asks the three index shards at the same time, merges their matches and returns the top results; if a shard is down, a full replica answers for that shard's part. For a write, the gateway is the coordinator of a group of six members (3 shards and 3 replicas): it takes the distributed lock from the elected index-node leader, gives the write the next number in one total order, sends it to every member and checks that they all hold the same data. A Milestone 5 transaction makes the write all-or-nothing with two-phase commit. The same documents are also kept in a peer-to-peer ring that can be searched without the gateway.
+This is a small distributed search engine. A client talks to a gateway (port 8000). For a search, the gateway asks the three index shards at the same time, merges their matches and returns the top results; if a shard is down, a full replica answers for that shard's part. For a write, the gateway is the coordinator of a group of six members (3 shards and 3 replicas): it takes the distributed lock from the elected index-node leader, gives the write the next number in one total order, sends it to every member and checks that they all hold the same data. A Milestone 5 transaction uses two-phase commit with an owner + replica-quorum rule so writes can succeed while a non-critical member is down. The same documents are also kept in a peer-to-peer ring that can be searched without the gateway.
 
 ```text
                  +--------+          pub-sub topic index.updates
@@ -276,7 +276,7 @@ The full client-gateway contract for Milestone 5 is in `docs/M5_CLIENT_INTEGRATI
 |------|--------------|
 | `client/client.py` | Menu and command line client: search, update, status, P2P, coordination and transaction commands, the M4/M5 demos and evidence files |
 | `gateway/gateway.py` | Listens on 8000, one thread per client. Searches go to all three shards in parallel and are merged; a shard that does not answer is replaced by a full replica for its partition |
-| `gateway/coordinator.py` | Group communication and transactions: numbers every write, multicasts it to the 6 members, replays missed updates, compares digests, publishes to the broker, and runs two-phase commit for `txn_update` |
+| `gateway/coordinator.py` | Group communication and transactions: numbers every write, multicasts it to the 6 members, replays missed updates, compares digests, publishes to the broker, and runs quorum 2PC for `txn_update` |
 | `gateway/durable_log.py` | The gateway's write-ahead log (`logs/gateway_wal.jsonl`): every update and transaction outcome is saved to disk before it is acted on |
 | `gateway/coord_bridge.py` | Takes and releases the distributed lock from the elected leader; reports leader and lock status |
 | `gateway/p2p_bridge.py` | Forwards P2P searches and ring requests, and copies updated documents into the ring |
@@ -296,14 +296,14 @@ Every document is stored on its shard (`doc_id % 3`) and on all three replicas, 
 
 ### Consistency model
 
-The gateway is the single sequencer: every write gets the next `update_id`, and every member applies writes strictly in that order (early arrivals wait in a holdback buffer, duplicates are ignored). Members prove they agree by comparing content digests. Transactions add two-phase commit, so a write reaches every member or none. Writes favour consistency over availability: while any member is down, transactions abort. Searches stay available, because a replica answers for a shard that is down.
+The gateway is the single sequencer: every write gets the next `update_id`, and every member applies writes strictly in that order (early arrivals wait in a holdback buffer, duplicates are ignored). Members prove they agree by comparing content digests. Transactions add two-phase commit with a prepare buffer on each member. Writes favour availability over all-6 consistency: a transaction commits when the owning shard and a majority of replicas prepare. Searches stay available, because a replica answers for a shard that is down.
 
 ### Transactions (two-phase commit)
 
 1. If the `txn_id` was already decided, the stored result is returned with `duplicate: true`; nothing is applied again.
 2. The gateway takes the distributed lock, so no other write can run at the same time.
-3. **Prepare:** all 6 members are asked for their state. A member that is behind is first sent the updates it missed. A member votes yes only if it answers and is fully caught up.
-4. **Commit** if all 6 vote yes: the commit record is saved to the durable log, then the update is multicast. **Abort** otherwise: no member is sent anything, so there is nothing to roll back.
+3. **Prepare:** each member is caught up, then sent `prepare_update` so the doc is buffered (not searchable). A member votes yes only if it answers `prepared`.
+4. **Commit** if the owning shard and at least 2 of 3 replicas voted yes: the commit record is saved to the durable log, then `commit_update` is sent to every yes-voter. Members that did not prepare catch up later via `index_update` replay. **Abort** otherwise: `abort_update` clears prepared buffers.
 5. The result is saved under the `txn_id` and the lock is released.
 
 ### Fault tolerance
@@ -314,7 +314,8 @@ The gateway is the single sequencer: every write gets the next `update_id`, and 
 
 ### Limitations
 
-- Transactions need all 6 members, so no write can commit while any member is down.
+- A transaction still aborts if the owning shard is down or fewer than two replicas can prepare.
+- Members that miss a quorum commit stay behind until the next catch-up replay (`in_sync: false` until then).
 - Members keep documents in memory; if all of them restart, the system starts again from the original documents.
 - There is one gateway. Its log survives a restart, but there is no standby gateway while it is down.
 - A member that crashes after voting yes is reported as committed with `in_sync: false` and is repaired on the next transaction.

@@ -17,22 +17,23 @@ Handles "update", "txn_update" and "status" requests from clients.
      match the replicas' digest for that shard
   6. release the distributed lock
 
-"txn_update" (Milestone 5): the same write as one all-or-nothing transaction,
-using two-phase commit with this coordinator as the transaction manager:
+"txn_update" (Milestone 5): the same write as a two-phase-commit transaction,
+using this coordinator as the transaction manager:
 
   1. if this txn_id was already decided, return the stored result with
      duplicate=true and change nothing (this makes client retries safe)
   2. acquire the distributed lock (no other write can interleave)
-  3. PREPARE: ask all 6 members for their state. A member that is behind is
-     first sent the updates it missed. A member votes yes only if it answers
-     and is fully caught up (its next_update_id is the gateway's next id)
-  4. COMMIT if all 6 vote yes: write the commit record to the durable log,
-     then run the normal multicast. ABORT otherwise: no member is sent
-     anything, so there is nothing to roll back
+  3. PREPARE: catch up each member, then send prepare_update so the doc is
+     buffered (not searchable). A member votes yes only if it answers prepared
+  4. COMMIT if the owning shard and at least 2 of 3 replicas voted yes: write
+     the commit record to the durable log, then send commit_update to every
+     yes-voter. Members that did not prepare stay behind and catch up later
+     via index_update replay. ABORT otherwise: send abort_update to prepared
+     members so their buffers are cleared
   5. store the result under txn_id (memory and durable log), release the lock
 
-  Writes are all-or-nothing (consistency over write availability); searches
-  stay available through replica failover in gateway.py.
+  Writes favour availability (owner + replica quorum) over all-6 consistency;
+  searches stay available through replica failover in gateway.py.
 
 Durability (Milestone 5, see durable_log.py): every update and every
 transaction outcome is written to logs/gateway_wal.jsonl before it is acted
@@ -70,6 +71,7 @@ MEMBERS = SHARD_PORTS + REPLICA_PORTS
 BROKER = ("127.0.0.1", 9000)
 TOPIC = "index.updates"
 TIMEOUT = 2.0
+QUORUM_REPLICAS = 2   # majority of 3 full replicas
 NETWORK_ERRORS = (OSError, ValueError, ConnectionError, ProtocolError)
 
 log = logging.getLogger("coordinator")
@@ -85,6 +87,10 @@ _wal = DurableLog()
 
 def _name(port):
     return f"index-{port}" if port in SHARD_PORTS else f"replica-{port}"
+
+
+def _owner_shard(doc_id):
+    return SHARD_PORTS[doc_id % len(SHARD_PORTS)]
 
 
 def start_fresh():
@@ -304,79 +310,174 @@ def _valid_txn_doc(doc):
             and isinstance(doc.get("body"), str) and doc["body"].strip() != "")
 
 
-def _prepare_member(port, expected_next, votes, why):
-    """Phase 1 for one member: vote yes only if it answers and is fully caught up."""
+def _prepare_member(port, txn_id, update_id, doc, votes, why):
+    """Catch up, then prepare_update. votes[port] = yes|no|absent."""
     try:
         reply = request_reply(HOST, port, make_message("status"), TIMEOUT)
     except NETWORK_ERRORS as error:
-        votes[port], why[port] = "no", f"unreachable: {error}"
+        votes[port], why[port] = "absent", f"unreachable: {error}"
         return
     nxt = reply.get("next_update_id")
     if type(nxt) is not int or nxt < 1:
         votes[port], why[port] = "no", f"bad status reply: {reply}"
         return
     _next[port] = nxt                       # trust the member, not our old belief
-    if nxt > expected_next:
+    if nxt > update_id:
         votes[port], why[port] = "no", f"ahead of the gateway (next_update_id={nxt})"
         return
-    if nxt < expected_next:
+    if nxt < update_id:
         log.warning("PREPARE %s is behind (next_update_id=%d, gateway at %d), replaying",
-                    _name(port), nxt, expected_next)
+                    _name(port), nxt, update_id)
         caught_up = {}
-        _send_to_member(port, expected_next - 1, caught_up)
-        if caught_up.get(port, {}).get("status") != "ack" or _next[port] != expected_next:
+        _send_to_member(port, update_id - 1, caught_up)
+        if caught_up.get(port, {}).get("status") != "ack" or _next[port] != update_id:
             votes[port] = "no"
             why[port] = f"could not catch up: {caught_up.get(port, {}).get('error', 'unknown')}"
             return
-    votes[port] = "yes"
+    try:
+        prep = make_message("prepare_update", txn_id=txn_id, update_id=update_id, doc=doc)
+        reply = request_reply(HOST, port, prep, TIMEOUT)
+    except NETWORK_ERRORS as error:
+        votes[port], why[port] = "absent", f"unreachable during prepare: {error}"
+        return
+    if reply.get("msg_type") == "prepared":
+        votes[port] = "yes"
+        log.info("TXN %s PREPARED on %s update_id=%d", txn_id, _name(port), update_id)
+    else:
+        votes[port] = "no"
+        why[port] = reply.get("reason") or str(reply)
+        log.warning("TXN %s PREPARE NACK on %s: %s", txn_id, _name(port), why[port])
 
 
-def _prepare(expected_next):
+def _prepare(txn_id, update_id, doc):
     """Run phase 1 on all members in parallel. Call with _lock held."""
     votes, why, threads = {}, {}, []
     for port in MEMBERS:
-        t = threading.Thread(target=_prepare_member, args=(port, expected_next, votes, why))
+        t = threading.Thread(target=_prepare_member,
+                             args=(port, txn_id, update_id, doc, votes, why))
         t.start()
         threads.append(t)
     for t in threads:
         t.join()
     for port in MEMBERS:
-        votes.setdefault(port, "no")
+        votes.setdefault(port, "absent")
         log.info("PREPARE %s votes %s%s", _name(port), votes[port].upper(),
                  f" ({why[port]})" if port in why else "")
     return votes, why
 
 
-def _aborted(txn_id, reason, votes, why):
-    return {"msg_type": "txn_result", "txn_id": txn_id, "outcome": "aborted", "reason": reason,
-            "duplicate": False, "votes": votes, "not_ready": why}
+def _decide_phase(port, decision_msg, members_out):
+    """Send commit_update or abort_update; retry commit once on failure."""
+    tries = 2 if decision_msg["msg_type"] == "commit_update" else 1
+    last_error = None
+    for _ in range(tries):
+        try:
+            reply = request_reply(HOST, port, decision_msg, TIMEOUT)
+            kind = reply.get("msg_type")
+            if decision_msg["msg_type"] == "commit_update" and kind == "committed":
+                _next[port] = reply.get("next_update_id", decision_msg["update_id"] + 1)
+                members_out[port] = {
+                    "status": "ack",
+                    "digest": reply.get("digest"),
+                    "doc_count": reply.get("doc_count"),
+                    "shard_digests": reply.get("shard_digests"),
+                }
+                return
+            if decision_msg["msg_type"] == "abort_update" and kind == "aborted":
+                members_out[port] = {"status": "aborted"}
+                return
+            last_error = reply
+        except NETWORK_ERRORS as error:
+            last_error = str(error)
+    members_out[port] = {"status": "failed", "error": str(last_error)}
+
+
+def _fanout_decision(ports, decision_msg):
+    """Send a commit/abort decision to the given ports in parallel."""
+    members_out, threads = {}, []
+    for port in ports:
+        t = threading.Thread(target=_decide_phase, args=(port, decision_msg, members_out))
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join()
+    return members_out
+
+
+def _quorum_ok(owner, votes):
+    owner_yes = votes.get(owner) == "yes"
+    replica_yes = sum(1 for p in REPLICA_PORTS if votes.get(p) == "yes")
+    return owner_yes and replica_yes >= QUORUM_REPLICAS
+
+
+def _abort_reason(owner, votes):
+    if votes.get(owner) != "yes":
+        return f"members not ready: {owner}"
+    short = [str(p) for p in REPLICA_PORTS if votes.get(p) != "yes"]
+    return "members not ready: " + ", ".join(short) if short else "quorum not met"
+
+
+def _aborted(txn_id, reason, votes, why, owner=None):
+    reply = {"msg_type": "txn_result", "txn_id": txn_id, "outcome": "aborted", "reason": reason,
+             "duplicate": False, "votes": votes, "not_ready": why,
+             "quorum": f"owner+{QUORUM_REPLICAS}/{len(REPLICA_PORTS)}"}
+    if owner is not None:
+        reply["owner_shard"] = owner
+    return reply
 
 
 def _run_txn(txn_id, doc, holder):
-    """Two-phase commit for one transaction. Call with _lock held."""
-    expected_next = _next_update_id
-    votes, why = _prepare(expected_next)
+    """Two-phase commit with owner+replica quorum. Call with _lock held."""
+    global _next_update_id
+    update_id = _next_update_id
+    owner = _owner_shard(doc["doc_id"])
+    votes, why = _prepare(txn_id, update_id, doc)
     vote_view = {str(p): votes[p] for p in MEMBERS}
-    not_ready = [p for p in MEMBERS if votes[p] != "yes"]
-    if not_ready:
-        reason = "members not ready: " + ", ".join(str(p) for p in not_ready)
-        log.warning("TXN %s ABORT (%s)", txn_id, reason)
-        return _aborted(txn_id, reason, vote_view, {str(p): why.get(p, "") for p in not_ready})
+    prepared_ports = [p for p in MEMBERS if votes.get(p) == "yes"]
 
-    log.info("TXN %s PREPARED: all %d members voted yes at next_update_id=%d",
-             txn_id, len(MEMBERS), expected_next)
+    if not _quorum_ok(owner, votes):
+        reason = _abort_reason(owner, votes)
+        if prepared_ports:
+            _fanout_decision(prepared_ports,
+                             make_message("abort_update", txn_id=txn_id, update_id=update_id))
+        log.warning("TXN %s ABORT update_id=%d (%s) votes=%s", txn_id, update_id, reason, vote_view)
+        return _aborted(txn_id, reason, vote_view,
+                        {str(p): why.get(p, "") for p in MEMBERS if votes.get(p) != "yes"},
+                        owner=owner)
+
+    index_msg = make_message("index_update", update_id=update_id, doc=doc)
     try:
-        update_id, result, delivered, p2p_updated, in_sync = _commit_locked(doc, holder, txn_id)
+        _wal.append({"kind": "update", "update_id": update_id, "txn_id": txn_id, "msg": index_msg})
     except LogWriteError as error:
+        if prepared_ports:
+            _fanout_decision(prepared_ports,
+                             make_message("abort_update", txn_id=txn_id, update_id=update_id))
         log.error("TXN %s ABORT: %s", txn_id, error)
-        return _aborted(txn_id, f"gateway could not write its durable log: {error}", vote_view, {})
-    log.info("TXN %s COMMIT update_id=%d in_sync=%s", txn_id, update_id, in_sync)
+        return _aborted(txn_id, f"gateway could not write its durable log: {error}", vote_view, {},
+                        owner=owner)
+
+    _update_log[update_id] = index_msg
+    _next_update_id = update_id + 1
+    log.info("TXN %s COMMIT update_id=%d owner=%s lock=%s -> commit_update to %d prepared",
+             txn_id, update_id, owner, holder, len(prepared_ports))
+
+    result = _fanout_decision(prepared_ports,
+                              make_message("commit_update", txn_id=txn_id, update_id=update_id))
+    for port in MEMBERS:
+        if port not in result:
+            result[port] = {"status": "failed", "error": "did not prepare"}
+
+    delivered = _publish(update_id, index_msg)
+    p2p_updated = p2p_bridge.publish_doc(doc)
+    in_sync = _check_sync(result)
     shards, replicas = _members_view(result)
+    log.info("TXN %s COMMITTED update_id=%d votes=%s in_sync=%s",
+             txn_id, update_id, vote_view, in_sync)
     return {"msg_type": "txn_result", "txn_id": txn_id, "outcome": "committed", "update_id": update_id,
-            "duplicate": False, "votes": vote_view,
-            "owner_shard": SHARD_PORTS[doc["doc_id"] % len(SHARD_PORTS)],
+            "duplicate": False, "votes": vote_view, "owner_shard": owner,
             "shards": shards, "replicas": replicas, "in_sync": in_sync,
-            "event_delivered_to": delivered, "p2p_updated": p2p_updated}
+            "event_delivered_to": delivered, "p2p_updated": p2p_updated,
+            "quorum": f"owner+{QUORUM_REPLICAS}/{len(REPLICA_PORTS)}"}
 
 
 def _finish_in_doubt(txn_id):

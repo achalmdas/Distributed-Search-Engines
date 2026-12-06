@@ -31,7 +31,9 @@ def _entry_peer():
     """First peer from the list that answers a ping."""
     for port in PEER_PORTS:
         try:
-            request_reply(HOST, port, make_message("ping"), 1.0)
+            # Short timeout: when the overlay is down, avoid blocking every index write
+            # on a full second per unused peer port (9101-9110).
+            request_reply(HOST, port, make_message("ping"), 0.15)
             return port
         except (OSError, ValueError):
             continue

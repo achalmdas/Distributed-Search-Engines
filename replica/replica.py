@@ -12,6 +12,8 @@ Messages (one JSON object per line):
     index_update : {"msg_type":"index_update","update_id":N,"doc":{doc_id,title,body}}
         -> ack  : {"msg_type":"ack","update_id":N,"node_id":..,"doc_count":..,"digest":..,"last_update_id":N}
         -> nack : {"msg_type":"nack","last_update_id":L,...}   (gap: update N is not L+1)
+    prepare_update / commit_update / abort_update : Milestone 5 two-phase commit
+        -> prepared | prepare_nack | committed | aborted
     status       : {"msg_type":"status"} -> {"msg_type":"status_reply", doc_count, digest, last_update_id, events_received}
     search       : {"request_id":..,"query":..} -> {"request_id":..,"node_id":..,"results":[...]}
 
@@ -45,6 +47,7 @@ with open(os.path.join(ROOT, "index_node", "data", "documents.json")) as f:
 state_lock = threading.Lock()
 last_update_id = 0
 events_received = 0
+prepared = {}   # update_id -> doc (at most one prepared txn; not searchable yet)
 
 
 def score(query, doc):
@@ -81,12 +84,65 @@ def apply_update(msg):
         elif uid == last_update_id + 1:
             DOCS[doc["doc_id"]] = doc
             last_update_id = uid
+            prepared.pop(uid, None)
             kind = "ack"
             log.info("APPLIED update_id=%d doc_id=%s", uid, doc["doc_id"])
         else:
             kind = "nack"                                  # gap: ask coordinator to replay
             log.warning("GAP: got update_id=%d but last applied is %d", uid, last_update_id)
     return make_message(kind, update_id=uid, **snapshot())
+
+
+def handle_prepare(msg):
+    """2PC prepare: buffer the doc without making it searchable."""
+    global prepared
+    uid, doc = msg["update_id"], msg["doc"]
+    with state_lock:
+        if uid <= last_update_id:
+            log.info("PREPARE update_id=%d already committed; idempotent prepared", uid)
+            return make_message("prepared", update_id=uid, txn_id=msg.get("txn_id"), **snapshot())
+        if uid != last_update_id + 1:
+            log.warning("PREPARE NACK update_id=%d last=%d", uid, last_update_id)
+            return make_message("prepare_nack", update_id=uid, txn_id=msg.get("txn_id"),
+                                reason="gap", **snapshot())
+        if prepared and uid not in prepared:
+            log.warning("PREPARE NACK update_id=%d busy with %s", uid, list(prepared))
+            return make_message("prepare_nack", update_id=uid, txn_id=msg.get("txn_id"),
+                                reason="busy", **snapshot())
+        prepared = {uid: doc}
+        log.info("PREPARED update_id=%d doc_id=%s", uid, doc.get("doc_id"))
+    return make_message("prepared", update_id=uid, txn_id=msg.get("txn_id"), **snapshot())
+
+
+def handle_commit(msg):
+    """2PC commit: apply the prepared doc into searchable state."""
+    global last_update_id, prepared
+    uid = msg["update_id"]
+    with state_lock:
+        if uid <= last_update_id:
+            log.info("COMMIT update_id=%d already applied; idempotent", uid)
+            return make_message("committed", update_id=uid, txn_id=msg.get("txn_id"), **snapshot())
+        doc = prepared.pop(uid, None)
+        if doc is None:
+            log.warning("COMMIT update_id=%d with nothing prepared", uid)
+            return make_message("error", update_id=uid, error="nothing prepared", **snapshot())
+        DOCS[doc["doc_id"]] = doc
+        last_update_id = uid
+        log.info("COMMITTED update_id=%d doc_id=%s", uid, doc["doc_id"])
+    return make_message("committed", update_id=uid, txn_id=msg.get("txn_id"), **snapshot())
+
+
+def handle_abort(msg):
+    """2PC abort: drop the prepared buffer for this update_id."""
+    global prepared
+    uid = msg["update_id"]
+    with state_lock:
+        if uid in prepared:
+            prepared.pop(uid)
+            log.info("ABORTED update_id=%d", uid)
+        else:
+            log.info("ABORT update_id=%d nothing prepared", uid)
+    return make_message("aborted", update_id=uid, txn_id=msg.get("txn_id"), **snapshot())
 
 
 def handle(conn, addr):
@@ -96,6 +152,12 @@ def handle(conn, addr):
         kind = msg.get("msg_type", "search")
         if kind == "index_update":
             reply = apply_update(msg)
+        elif kind == "prepare_update":
+            reply = handle_prepare(msg)
+        elif kind == "commit_update":
+            reply = handle_commit(msg)
+        elif kind == "abort_update":
+            reply = handle_abort(msg)
         elif kind == "status":
             reply = make_message("status_reply", events_received=events_received, **snapshot())
         else:

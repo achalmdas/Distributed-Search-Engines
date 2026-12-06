@@ -56,17 +56,15 @@ Rules the client relies on:
 3. **Deduplication:** the gateway stores `txn_id -> reply`. A request with a `txn_id` it has already decided returns the stored reply with `duplicate: true` and the original `update_id`; nothing is applied again. This is what makes client retries safe. Reusing `request_id` is not enough, because the gateway never deduplicated on it.
 4. Errors returned *before any change* keep today's form, `{"error": .., "error_type": ..}`, with `error_type` one of `invalid_request`, `invalid_json`, `lock_unavailable`. The client reports these as REJECTED (definitely not applied). Any other error type is reported as UNCERTAIN, because it could have happened mid-commit.
 
-### Proposed commit rule (open for team discussion)
+### Commit rule (owner + replica quorum)
 
 1. Acquire the distributed lock (unchanged from M4).
-2. **Prepare:** ask all 6 members for `status`. A member that answers but is behind is first sent its missed updates (the existing replay in `_send_to_member`), then asked again. Each member votes `yes` only if it answers and its `next_update_id` equals the gateway's next id.
-3. **Commit** if all 6 vote yes: assign `update_id` and run the existing multicast.
-4. **Abort** otherwise: send no `index_update` at all, so nothing needs rolling back.
+2. **Prepare:** catch up each member (existing `_send_to_member` replay), then send `prepare_update` so the doc is buffered and not yet searchable. A member votes `yes` only if it answers `prepared`.
+3. **Commit** if the **owning shard** and **at least 2 of 3 replicas** voted yes: write the commit record to the durable gateway log, then send `commit_update` to every yes-voter. Members that did not prepare stay behind and are repaired later by `index_update` replay from the log.
+4. **Abort** otherwise: send `abort_update` to prepared members so their buffers are cleared (nothing searchable was applied).
 5. Store the reply under `txn_id`, release the lock.
 
-This makes writes all-or-nothing (consistency is chosen over write availability) while searches stay available through replica failover. A member that crashes *after* voting yes but before acking is reported as committed with `in_sync: false` and repaired by replay. State this in the report as a limitation, together with: the `txn_id` table is in memory and is lost if the gateway restarts.
-
-If the team prefers a quorum rule (for example commit with 2 of 3 replicas), the client does not change; only `--demo-failover`'s printed expectation does (a commit during the failure is also accepted as a definite outcome).
+Writes favour availability over all-6 consistency; searches stay available through replica failover. A member that crashes *after* voting yes but before acking commit is reported as committed with `in_sync: false` and repaired by replay. The durable log keeps `txn_id` dedup and catch-up history across gateway restarts.
 
 ### Search reply (additive fields)
 

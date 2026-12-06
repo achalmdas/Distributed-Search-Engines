@@ -337,7 +337,7 @@ def handle_client(client_socket: socket.socket, client_address: tuple[str, int])
 
             if raw_request.get("msg_type") in ("update", "status", "txn_update"):
                 # Milestone 2: group communication; M4: updates hold the distributed lock;
-                # M5: txn_update is an all-or-nothing transaction (two-phase commit)
+                # M5: txn_update runs 2PC with owner + replica-quorum commit
                 response = coordinator.handle(raw_request, clock)
             elif raw_request.get("msg_type") in ("p2p_search", "p2p_ring"):
                 # Milestone 3: lookup and search through the peer-to-peer overlay

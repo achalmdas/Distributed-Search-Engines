@@ -3,14 +3,14 @@ End-to-end transaction and fault-tolerance test (Milestone 5, gateway side).
 
 Starts the broker, 3 index shards, 3 replicas and the gateway, then checks:
   1. a durable log left by an earlier run is not replayed into a fresh group
-  2. a transaction commits on all 6 members (two-phase commit, all vote yes)
+  2. a transaction commits (2PC prepare buffer + owner/replica quorum)
   3. retrying the same txn_id returns the stored result and applies nothing
   4. invalid transactions are rejected before anything changes
-  5. with shard 8002 down, a transaction aborts and leaves no trace, while
-     search still works through a replica (failover)
+  5. quorum availability: a non-owner shard down still commits; the owning
+     shard down aborts and leaves no searchable trace; search fails over
   6. retrying the aborted txn_id returns the same abort
   7. after 8002 restarts, the prepare phase replays what it missed and the
-     next transaction commits on all 6 members
+     next transaction commits with all members in sync
   8. after the gateway restarts, its durable log still deduplicates old
      txn_ids and still replays old updates to a member that is behind
   9. a commit record written just before a gateway crash is finished on
@@ -177,12 +177,13 @@ def main():
         check(os.path.exists(WAL + ".prev"), "the old log was archived as .prev, not deleted")
         check(status()["in_sync"], "all members start in sync")
 
-        step("2. A transaction commits on all 6 members")
+        step("2. A transaction commits (prepare buffer + quorum)")
         t1, w1 = f"txn-{uuid.uuid4()}", token("m5one")
         r = txn(16, "Raft", f"Leader election and log replication {w1}", t1)
         check(committed(r, 1), f"outcome committed with update_id 1 (got {r.get('outcome')}, {r.get('update_id')})")
         check(r.get("txn_id") == t1 and r.get("duplicate") is False, "reply echoes the txn_id, duplicate=false")
         check(r.get("votes") == {str(p): "yes" for p in MEMBERS}, "all 6 members voted yes in the prepare phase")
+        check(r.get("quorum") == "owner+2/3", "reply reports the owner+replica quorum rule")
         check(r.get("in_sync") is True, "all members acked and digests match")
         s = search(w1)
         check(ids(s) == [16] and s["served_by"]["1"] == "index-8002", "doc 16 is searchable from its shard 8002")
@@ -209,22 +210,37 @@ def main():
         check(r.get("error_type") == "invalid_request", "empty title -> invalid_request")
         check(all(v["next_update_id"] == 3 for v in member_view(status()).values()), "nothing was applied")
 
-        step("5. Shard 8002 crashes: the transaction aborts, search fails over")
+        step("5a. Non-owner shard 8001 down: quorum still commits (owner is 8002 for doc 13)")
+        stop(8001)
+        st = status()
+        check(st["shards"]["8001"]["status"] == "down", "the gateway detects that 8001 is down")
+        t3a, w3a = f"txn-{uuid.uuid4()}", token("m5quorum")
+        # doc 13 % 3 == 1 -> owner 8002; 8001 is not required for quorum
+        r = txn(13, "Quorum Write", f"Commit while non-owner down {w3a}", t3a)
+        check(committed(r, 3), f"committed with non-owner down (got {r.get('outcome')}, {r.get('update_id')})")
+        check(r.get("votes", {}).get("8001") == "absent"
+              and r.get("votes", {}).get("8002") == "yes"
+              and sum(1 for p in REPLICAS if r.get("votes", {}).get(str(p)) == "yes") >= 2,
+              "owner + replica quorum prepared; 8001 absent")
+        check(r.get("in_sync") is False, "in_sync false while 8001 did not prepare")
+        check(ids(search(w3a)) == [13], "quorum-committed document is searchable")
+
+        step("5b. Owning shard 8002 down: transaction aborts, search fails over")
         stop(8002)
         st = status()
         check(st["shards"]["8002"]["status"] == "down", "the gateway detects that 8002 is down")
         before = {p: st["replicas"][p]["digest"] for p in st["replicas"]}
         t3, w3 = f"txn-{uuid.uuid4()}", token("m5three")
+        # doc 22 -> owner shard 8002
         r = txn(22, "Gossip", f"Epidemic protocols spread state {w3}", t3)
         check(r.get("outcome") == "aborted" and "8002" in r.get("reason", ""), f"aborted: {r.get('reason')}")
-        check(r.get("votes", {}).get("8002") == "no"
-              and all(r["votes"][str(p)] == "yes" for p in MEMBERS if p != 8002),
-              "8002 voted no, the 5 live members voted yes")
+        check(r.get("votes", {}).get("8002") == "absent", "owning shard 8002 was absent")
         check("update_id" not in r, "an aborted transaction has no update_id")
         st = status()
         check({p: st["replicas"][p]["digest"] for p in st["replicas"]} == before, "replica digests unchanged")
-        check(all(v["next_update_id"] == 3 for p, v in member_view(st).items() if p != "8002"),
-              "no live member received an update")
+        check(all(v["next_update_id"] == 4 for p, v in member_view(st).items()
+                  if p not in ("8001", "8002") and v.get("status") == "ack"),
+              "no live prepared member advanced past the aborted txn")
         check(ids(search(w3)) == [], "the aborted document is not searchable")
         s = search(w1)
         check(ids(s) == [16] and s["served_by"]["1"].startswith("replica-") and s["degraded"] is False,
@@ -234,14 +250,15 @@ def main():
         r = txn(22, "Gossip", f"Epidemic protocols spread state {w3}", t3)
         check(r.get("outcome") == "aborted" and r.get("duplicate") is True, "aborted, duplicate=true")
 
-        step("7. 8002 restarts empty; the prepare phase catches it up, then the transaction commits")
+        step("7. 8001 and 8002 restart; prepare catches them up, then a transaction commits in sync")
+        start_member(8001)
         start_member(8002)
-        check(wait_until(lambda: answers(8002)), "8002 is listening again")
+        check(wait_until(lambda: answers(8001) and answers(8002)), "8001 and 8002 are listening again")
         st = status()
-        check(st["shards"]["8002"]["next_update_id"] == 1, "8002 lost the 2 committed updates (in-memory state)")
+        check(st["shards"]["8002"]["next_update_id"] == 1, "8002 lost committed updates (in-memory state)")
         t4, w4 = f"txn-{uuid.uuid4()}", token("m5four")
         r = txn(25, "Vector Clocks", f"Causality between events {w4}", t4)
-        check(committed(r, 3) and r.get("in_sync") is True, "committed as update_id 3 and all 6 members in sync")
+        check(committed(r, 4) and r.get("in_sync") is True, "committed as update_id 4 and all 6 members in sync")
         s = search(w1)
         check(ids(s) == [16] and s["served_by"]["1"] == "index-8002", "doc 16 is back on shard 8002 (replayed)")
         check(status()["in_sync"], "status: every member at the same update, digests match")
@@ -250,8 +267,8 @@ def main():
         stop(8013)
         w5 = token("m5five")
         r = gw({"msg_type": "update", "doc": {"doc_id": 28, "title": "Chord", "body": f"Finger tables {w5}"}})
-        check(r.get("update_id") == 4 and r["replicas"]["8013"]["status"] == "failed",
-              "a plain M2 update (update_id 4) is applied while replica 8013 is down")
+        check(r.get("update_id") == 5 and r["replicas"]["8013"]["status"] == "failed",
+              "a plain M2 update (update_id 5) is applied while replica 8013 is down")
         stop("gateway")
         start_gateway()
         start_member(8013)
@@ -262,8 +279,8 @@ def main():
         check(r.get("outcome") == "aborted" and r.get("duplicate") is True, "txn 3 retried after the restart: still aborted")
         t5, w6 = f"txn-{uuid.uuid4()}", token("m5six")
         r = txn(31, "Bully", f"Highest id wins {w6}", t5)
-        check(committed(r, 5) and r.get("in_sync") is True,
-              "new transaction commits as update_id 5; 8013 was replayed updates 1-4 from the durable log")
+        check(committed(r, 6) and r.get("in_sync") is True,
+              "new transaction commits as update_id 6; 8013 was replayed updates 1-5 from the durable log")
         check(ids(search(w5)) == [28] and status()["in_sync"], "the update from before the restart survived")
 
         step("9. A commit record written just before a gateway crash is finished on restart")
@@ -271,16 +288,16 @@ def main():
         t6, w7 = f"txn-{uuid.uuid4()}", token("m5seven")
         doc = {"doc_id": 34, "title": "Two-Phase Commit", "body": f"Prepare then commit {w7}"}
         with open(WAL, "a", encoding="utf-8") as f:     # decided, but no member was told
-            f.write(json.dumps({"kind": "update", "update_id": 6, "txn_id": t6,
-                                "msg": make_message("index_update", update_id=6, doc=doc)}) + "\n")
+            f.write(json.dumps({"kind": "update", "update_id": 7, "txn_id": t6,
+                                "msg": make_message("index_update", update_id=7, doc=doc)}) + "\n")
         start_gateway()
         check(status()["in_sync"] is False, "status shows the members are one update behind the log")
         r = txn(34, doc["title"], doc["body"], t6)
-        check(committed(r, 6) and r.get("duplicate") is True and r.get("in_sync") is True,
-              "the retry finishes the in-doubt commit as update_id 6 on all members")
+        check(committed(r, 7) and r.get("duplicate") is True and r.get("in_sync") is True,
+              "the retry finishes the in-doubt commit as update_id 7 on all members")
         check(ids(search(w7)) == [34], "the in-doubt document is searchable")
         r = txn(37, "Quorum", f"Majority intersection {token('m5eight')}")
-        check(committed(r, 7), "the next transaction continues with update_id 7")
+        check(committed(r, 8), "the next transaction continues with update_id 8")
 
         step("10. The real client demos (John's --demo-failover and --demo-recovery)")
         code, out = run_client_demo(["--demo-failover", "load balancing", "--wait", "40"], lambda: stop(8002))

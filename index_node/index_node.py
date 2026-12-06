@@ -129,9 +129,10 @@ log.info(
 requests_handled = 0
 counter_lock = threading.Lock()      # protects requests_handled (critical section)
 
-docs_lock = threading.Lock()         # protects DOCS, holdback and next_update_id
+docs_lock = threading.Lock()         # protects DOCS, holdback, prepared and next_update_id
 next_update_id = 1                   # the update we are waiting for (total order)
 holdback = {}                        # update_id -> doc, updates that arrived early
+prepared = {}                        # update_id -> doc (2PC; not searchable until commit)
 
 work_queue = queue.Queue()           # main thread to worker threads
 
@@ -258,6 +259,7 @@ def handle_search(request):
 def handle_index_update(update):
     status = apply_update(update)
     with docs_lock:
+        prepared.pop(update.get("update_id"), None)
         doc_count, doc_digest, next_id = len(DOCS), digest(), next_update_id
     log.info("UPDATE update_id=%s status=%s doc_count=%d digest=%s next_update_id=%d",
              update.get("update_id"), status, doc_count, doc_digest, next_id)
@@ -271,6 +273,77 @@ def handle_index_update(update):
         "status": status,
         "next_update_id": next_id,      # lets the coordinator replay what we missed
     }
+
+
+def handle_prepare_update(request):
+    """2PC prepare: accept the next update_id slot without applying to DOCS yet."""
+    global prepared
+    update_id = request.get("update_id")
+    doc = request.get("doc")
+    if not isinstance(update_id, int) or not isinstance(doc, dict):
+        raise ValueError("prepare_update needs integer update_id and doc")
+    with docs_lock:
+        if update_id < next_update_id:
+            log.info("PREPARE update_id=%d already committed; idempotent prepared", update_id)
+            return {"msg_type": "prepared", "update_id": update_id, "txn_id": request.get("txn_id"),
+                    "node_id": NODE_ID, "doc_count": len(DOCS), "digest": digest(),
+                    "next_update_id": next_update_id}
+        if update_id > next_update_id:
+            log.warning("PREPARE NACK update_id=%d waiting for %d", update_id, next_update_id)
+            return {"msg_type": "prepare_nack", "update_id": update_id, "txn_id": request.get("txn_id"),
+                    "node_id": NODE_ID, "reason": "gap", "doc_count": len(DOCS),
+                    "digest": digest(), "next_update_id": next_update_id}
+        if prepared and update_id not in prepared:
+            log.warning("PREPARE NACK update_id=%d busy with %s", update_id, list(prepared))
+            return {"msg_type": "prepare_nack", "update_id": update_id, "txn_id": request.get("txn_id"),
+                    "node_id": NODE_ID, "reason": "busy", "doc_count": len(DOCS),
+                    "digest": digest(), "next_update_id": next_update_id}
+        prepared = {update_id: doc}
+        log.info("PREPARED update_id=%d doc_id=%s owns=%s", update_id, doc.get("doc_id"), owns(doc))
+        return {"msg_type": "prepared", "update_id": update_id, "txn_id": request.get("txn_id"),
+                "node_id": NODE_ID, "doc_count": len(DOCS), "digest": digest(),
+                "next_update_id": next_update_id}
+
+
+def handle_commit_update(request):
+    """2PC commit: apply prepared doc (if this shard owns it) and advance the cursor."""
+    global next_update_id, prepared
+    update_id = request.get("update_id")
+    if not isinstance(update_id, int):
+        raise ValueError("commit_update needs integer update_id")
+    with docs_lock:
+        if update_id < next_update_id:
+            log.info("COMMIT update_id=%d already applied; idempotent", update_id)
+            return {"msg_type": "committed", "update_id": update_id, "txn_id": request.get("txn_id"),
+                    "node_id": NODE_ID, "doc_count": len(DOCS), "digest": digest(),
+                    "next_update_id": next_update_id}
+        doc = prepared.pop(update_id, None)
+        if doc is None:
+            log.warning("COMMIT update_id=%d with nothing prepared", update_id)
+            return {"msg_type": "error", "update_id": update_id, "node_id": NODE_ID,
+                    "error": "nothing prepared", "next_update_id": next_update_id}
+        if owns(doc):
+            store_doc(doc)
+        next_update_id = update_id + 1
+        log.info("COMMITTED update_id=%d doc_id=%s owns=%s", update_id, doc.get("doc_id"), owns(doc))
+        return {"msg_type": "committed", "update_id": update_id, "txn_id": request.get("txn_id"),
+                "node_id": NODE_ID, "doc_count": len(DOCS), "digest": digest(),
+                "next_update_id": next_update_id}
+
+
+def handle_abort_update(request):
+    """2PC abort: drop the prepared buffer; do not advance next_update_id."""
+    global prepared
+    update_id = request.get("update_id")
+    with docs_lock:
+        if isinstance(update_id, int) and update_id in prepared:
+            prepared.pop(update_id)
+            log.info("ABORTED update_id=%d", update_id)
+        else:
+            log.info("ABORT update_id=%s nothing prepared", update_id)
+        return {"msg_type": "aborted", "update_id": update_id, "txn_id": request.get("txn_id"),
+                "node_id": NODE_ID, "doc_count": len(DOCS), "digest": digest(),
+                "next_update_id": next_update_id}
 
 
 def handle_status():
@@ -296,6 +369,12 @@ def handle(conn, addr):
             response = handle_search(request)
         elif msg_type == "index_update":
             response = handle_index_update(request)
+        elif msg_type == "prepare_update":
+            response = handle_prepare_update(request)
+        elif msg_type == "commit_update":
+            response = handle_commit_update(request)
+        elif msg_type == "abort_update":
+            response = handle_abort_update(request)
         elif msg_type == "status":
             response = handle_status()
         elif msg_type == "ping":
