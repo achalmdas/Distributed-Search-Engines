@@ -24,7 +24,10 @@ python scripts\p2p_cli.py publish 9101 >nul
 start "gateway 8000" python gateway\gateway.py
 timeout /t 2 /nobreak >nul
 
+start "web UI 8080" python webui\server.py
+
 echo.
+echo Open http://127.0.0.1:8080 in a browser for the web UI.
 echo All services started. 1 search, 2 add/update, 3 sync status, 4-5 peer-to-peer, 6-8 coordination, 9 quit.
 echo.
 python client\client.py

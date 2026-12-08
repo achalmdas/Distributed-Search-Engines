@@ -379,6 +379,10 @@ def handle(conn, addr):
             response = handle_status()
         elif msg_type == "ping":
             response = {"msg_type": "pong", "node_id": NODE_ID}
+        elif msg_type == "list_docs":
+            # Final demo: the gateway builds the web graph (links) for PageRank
+            with docs_lock:
+                response = {"msg_type": "docs", "node_id": NODE_ID, "docs": list(DOCS)}
         else:
             raise ValueError(f"unknown msg_type: {msg_type}")
 

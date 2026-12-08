@@ -39,6 +39,11 @@ echo "Starting gateway on port 8000..."
 python3 gateway/gateway.py > /dev/null 2>&1 &
 GATEWAY_PID=$!
 
+
+echo "Starting web UI on http://127.0.0.1:8080 ..."
+python3 webui/server.py > /dev/null 2>&1 &
+PIDS="$PIDS $!"
+
 cleanup() {
   echo ""
   echo "Shutting down all services..."

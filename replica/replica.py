@@ -160,6 +160,10 @@ def handle(conn, addr):
             reply = handle_abort(msg)
         elif kind == "status":
             reply = make_message("status_reply", events_received=events_received, **snapshot())
+        elif kind == "list_docs":
+            # Final demo: used for the web graph when a shard is down
+            with state_lock:
+                reply = make_message("docs", node_id=NODE_ID, docs=list(DOCS.values()))
         else:
             reply = {"request_id": msg.get("request_id"), "node_id": NODE_ID,
                      "results": search(msg.get("query", ""))}

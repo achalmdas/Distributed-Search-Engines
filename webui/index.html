@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DistSearch</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #f5f6f8; --panel: #ffffff; --ink: #1c2330; --muted: #677085; --line: #e2e5ea;
+    --blue: #2f6fde; --blue-soft: #e8f0fd; --green: #1f9d55; --green-soft: #e6f6ec;
+    --red: #d64545; --red-soft: #fdecec; --amber: #b7791f; --amber-soft: #fdf3e1;
+    --ad: #8a5a00; --ad-soft: #fff7e0;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+         background: var(--bg); color: var(--ink); }
+  header { display: flex; align-items: center; gap: 16px; padding: 12px 22px; background: var(--panel);
+           border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5; }
+  .logo { font-weight: 700; font-size: 20px; letter-spacing: -0.3px; }
+  .logo span { color: var(--blue); }
+  .tag { color: var(--muted); font-size: 13px; }
+  .gw { margin-left: auto; font-size: 13px; display: flex; gap: 8px; align-items: center; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; background: var(--green); }
+  .dot.down { background: var(--red); }
+  main { display: grid; grid-template-columns: minmax(380px, 1fr) minmax(420px, 1.15fr); gap: 18px;
+         padding: 18px 22px; max-width: 1500px; margin: 0 auto; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); margin: 0 0 10px; }
+  form.search { display: flex; gap: 8px; }
+  input, textarea, select { font: inherit; border: 1px solid var(--line); border-radius: 7px; padding: 9px 11px;
+         background: #fff; color: var(--ink); width: 100%; }
+  input:focus, textarea:focus { outline: 2px solid var(--blue-soft); border-color: var(--blue); }
+  button { font: inherit; font-weight: 600; border: 0; border-radius: 7px; padding: 9px 16px; cursor: pointer;
+           background: var(--blue); color: #fff; white-space: nowrap; }
+  button.ghost { background: var(--blue-soft); color: var(--blue); }
+  button:disabled { opacity: .55; cursor: wait; }
+  .hint { color: var(--muted); font-size: 12.5px; margin-top: 6px; }
+  .served { display: flex; gap: 6px; flex-wrap: wrap; margin: 12px 0 4px; font-size: 12px; }
+  .chip { border-radius: 99px; padding: 2px 9px; background: var(--green-soft); color: var(--green); font-weight: 600; }
+  .chip.backup { background: var(--amber-soft); color: var(--amber); }
+  .ad { border: 1px solid #f1dfae; background: var(--ad-soft); border-radius: 8px; padding: 10px 12px; margin: 10px 0; }
+  .ad .label { font-size: 11px; font-weight: 700; color: var(--ad); letter-spacing: .5px; }
+  .ad .t { font-weight: 600; color: var(--ad); }
+  .ad .meta { font-size: 12px; color: var(--muted); }
+  .result { padding: 11px 0; border-top: 1px solid var(--line); display: grid; grid-template-columns: 28px 1fr; gap: 4px 8px; }
+  .result:first-of-type { border-top: 0; }
+  .rank { font-weight: 700; color: var(--blue); font-size: 16px; }
+  .result .t { font-weight: 600; font-size: 15px; }
+  .math { font-size: 12.5px; color: var(--muted); grid-column: 2; }
+  .math b { color: var(--ink); }
+  .compare { margin-top: 10px; font-size: 12.5px; background: var(--bg); border-radius: 7px; padding: 8px 10px; color: var(--muted); }
+  .empty { color: var(--muted); padding: 18px 0; text-align: center; }
+  #graph { width: 100%; height: 540px; display: block; }
+  #graph .edge { stroke: #c4cad4; stroke-width: 1.2; }
+  #graph .edge.hot { stroke: var(--blue); stroke-width: 2; }
+  #graph .node circle { fill: #9fb6dc; stroke: #fff; stroke-width: 2; cursor: pointer; }
+  #graph .node.hit circle { fill: var(--blue); }
+  #graph .node.new circle { fill: var(--green); }
+  #graph .node text { font-size: 11px; fill: var(--ink); pointer-events: none; }
+  #graph .node .lbl { paint-order: stroke; stroke: #fff; stroke-width: 3px; }
+  #graph .node .num { fill: #fff; font-weight: 700; text-anchor: middle; dominant-baseline: central; }
+  .legend { font-size: 12px; color: var(--muted); display: flex; gap: 14px; flex-wrap: wrap; margin-top: 6px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; vertical-align: -1px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  td, th { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; }
+  .bar { height: 6px; background: var(--blue); border-radius: 3px; }
+  .cluster { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .node-card { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 12.5px; }
+  .node-card .n { font-weight: 700; display: flex; justify-content: space-between; align-items: center; }
+  .node-card.down { background: var(--red-soft); border-color: #f3c4c4; }
+  .node-card .sub { color: var(--muted); }
+  .crown { font-size: 11px; font-weight: 700; color: var(--amber); background: var(--amber-soft); border-radius: 99px; padding: 1px 7px; }
+  .rowtitle { font-size: 12px; font-weight: 600; color: var(--muted); margin: 10px 0 6px; }
+  .sync { margin-top: 10px; font-size: 13px; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 10px; }
+  .tabs button { background: var(--bg); color: var(--muted); }
+  .tabs button.on { background: var(--blue-soft); color: var(--blue); }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .field { margin-bottom: 8px; }
+  .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 3px; }
+  .links { max-height: 120px; overflow: auto; border: 1px solid var(--line); border-radius: 7px; padding: 6px 8px; font-size: 12.5px; }
+  .links label { display: block; }
+  .links input { width: auto; margin-right: 6px; }
+  .outcome { margin-top: 10px; border-radius: 7px; padding: 9px 11px; font-size: 13px; }
+  .outcome.ok { background: var(--green-soft); }
+  .outcome.bad { background: var(--red-soft); }
+  .votes { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 5px; }
+  .vote { font-size: 11.5px; border-radius: 5px; padding: 1px 6px; background: #fff; border: 1px solid var(--line); }
+  .vote.yes { color: var(--green); } .vote.no { color: var(--red); }
+  .stack > * + * { margin-top: 18px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">Dist<span>Search</span></div>
+  <div class="tag">a distributed search engine for CS students</div>
+  <div class="gw" id="gw"><span class="dot"></span> gateway :8000</div>
+</header>
+
+<main>
+  <div class="stack">
+    <section class="panel">
+      <h2>Search</h2>
+      <form class="search" id="searchForm">
+        <input id="q" placeholder="Try: Fault tolerance, search engine, server" autocomplete="off">
+        <button>Search</button>
+      </form>
+      <div class="hint">Ranked by <b>keyword matches x importance (PageRank)</b>. Importance 1.00 = an average page.</div>
+      <div id="served"></div>
+      <div id="ads"></div>
+      <div id="results"><div class="empty">Search to see ranked results.</div></div>
+      <div id="compare"></div>
+    </section>
+
+    <section class="panel">
+      <h2>Publish</h2>
+      <div class="tabs">
+        <button class="on" data-tab="page" type="button">New page</button>
+        <button data-tab="ad" type="button">Buy an ad</button>
+      </div>
+      <form id="pubForm">
+        <div class="grid2">
+          <div class="field"><label>Page ID</label><input id="pid" type="number" min="0"></div>
+          <div class="field"><label>Title</label><input id="ptitle" required></div>
+        </div>
+        <div class="field"><label>Text</label><textarea id="pbody" rows="2" required></textarea></div>
+        <div class="field" id="linkField"><label>Links to (Pages this page points to)</label><div class="links" id="linkList"></div></div>
+        <div id="adFields" style="display:none">
+          <div class="grid2">
+            <div class="field"><label>Advertiser</label><input id="adv"></div>
+            <div class="field"><label>Bid per click ($)</label><input id="bid" type="number" step="0.01" min="0" value="1.00"></div>
+          </div>
+          <div class="field"><label>Keywords (comma separated)</label><input id="kw" placeholder="fault, tolerance, replication"></div>
+        </div>
+        <button id="pubBtn">Publish (Two-phase commit)</button>
+      </form>
+      <div id="outcome"></div>
+    </section>
+  </div>
+
+  <div class="stack">
+    <section class="panel">
+      <h2>Web graph - how pages link to each other</h2>
+      <svg id="graph"></svg>
+      <div class="legend">
+        <span><i style="background:#9fb6dc"></i>Page (bigger = higher PageRank)</span>
+        <span><i style="background:var(--blue)"></i>In your search results</span>
+        <span><i style="background:var(--green)"></i>Just published</span>
+        <span>arrow = "links to"</span>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>PageRank - most important pages</h2>
+      <table id="prTable"></table>
+    </section>
+
+    <section class="panel">
+      <h2>Servers</h2>
+      <div id="coord" class="hint"></div>
+      <div class="rowtitle">Index shards (each holds 1/3 of the pages)</div>
+      <div class="cluster" id="shards"></div>
+      <div class="rowtitle">Backup copies (each holds every page)</div>
+      <div class="cluster" id="replicas"></div>
+      <div class="sync" id="sync"></div>
+    </section>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+let graph = { nodes: [], edges: [], ads: [] };
+let hits = new Set(), justAdded = new Set(), tab = "page";
+const pos = {};           // doc_id -> {x, y}, kept between refreshes so the layout stays put
+
+async function api(path, opts) {
+  try { const r = await fetch(path, opts); return await r.json(); }
+  catch (e) { return { error: "web UI server unreachable", error_type: "gateway_down" }; }
+}
+
+function setGateway(ok) {
+  $("gw").innerHTML = `<span class="dot ${ok ? "" : "down"}"></span> gateway :8000 ${ok ? "up" : "DOWN"}`;
+}
+
+function servedChips(served) {
+  const names = { "0": "Part 1", "1": "Part 2", "2": "Part 3" };
+  return `<div class="served">` + ["0", "1", "2"].map(k => {
+    const s = served?.[k];
+    if (!s) return `<span class="chip backup" style="background:var(--red-soft);color:var(--red)">${names[k]}: nobody answered</span>`;
+    const backup = s.startsWith("replica");
+    return `<span class="chip ${backup ? "backup" : ""}">${names[k]}: ${backup ? "backup " : ""}${esc(s)}</span>`;
+  }).join("") + `</div>`;
+}
+
+// ---------------------------------------------------------------- search
+$("searchForm").onsubmit = async (e) => {
+  e.preventDefault();
+  const q = $("q").value.trim();
+  if (!q) return;
+  const r = await api("/api/search?q=" + encodeURIComponent(q));
+  if (r.error) {
+    setGateway(r.error_type !== "gateway_down");
+    $("results").innerHTML = `<div class="outcome bad">${r.error_type === "gateway_down" ? "The gateway is down, so search is unavailable. It will work again as soon as the gateway restarts." : esc(r.error)}</div>`;
+    $("ads").innerHTML = $("served").innerHTML = $("compare").innerHTML = "";
+    return;
+  }
+  setGateway(true);
+  $("served").innerHTML = servedChips(r.served_by);
+  $("ads").innerHTML = (r.ads || []).map(a => `
+    <div class="ad"><div class="label">SPONSORED</div>
+      <div class="t">${esc(a.title)}</div>
+      <div>${esc(a.body)}</div>
+      <div class="meta">${esc(a.advertiser)} | bid $${Number(a.bid).toFixed(2)} per click | keywords: ${esc(a.keywords.join(", "))}</div>
+    </div>`).join("");
+  hits = new Set(r.results.map(x => x.doc_id));
+  $("results").innerHTML = r.results.length ? r.results.map((x, i) => `
+    <div class="result"><div class="rank">${i + 1}</div>
+      <div class="t">${esc(x.title)} <span class="hint">#${x.doc_id}</span></div>
+      <div class="math"><b>${x.keyword_score}</b> keyword match${x.keyword_score == 1 ? "" : "es"} x importance <b>${x.importance.toFixed(2)}</b>
+        = <b>${x.score.toFixed(2)}</b> | linked from ${x.links_in} page${x.links_in == 1 ? "" : "s"}</div>
+    </div>`).join("") : `<div class="empty">No pages match "${esc(q)}".</div>`;
+  const kw = r.keyword_only_order || [], pr = r.results.map(x => x.doc_id);
+  const title = id => (graph.nodes.find(n => n.doc_id === id) || {}).title || "#" + id;
+  $("compare").innerHTML = kw.length > 1 ? `<div class="compare">Counting keywords only, the order would be:
+      ${kw.map(id => esc(title(id))).join(" -> ")}${JSON.stringify(kw) === JSON.stringify(pr) ? " (same order)" : " - PageRank changed it."}</div>` : "";
+  drawGraph();
+};
+
+// ---------------------------------------------------------------- web graph
+// The layout is deterministic: the same pages and links always give the same picture.
+// It only reruns when pages or links change, and a final pass pushes apart any
+// labels that touch, so text never overlaps.
+let layoutKey = "", rad = {}, labelW = {};
+
+function seeded(id) {                       // repeatable "random" number in [0, 1) per page id
+  let x = Math.sin(id * 12.9898 + 78.233) * 43758.5453;
+  return x - Math.floor(x);
+}
+
+function shortTitle(t) { return t.length > 26 ? t.slice(0, 25) + "..." : t; }
+
+function box(id) {                          // the circle plus its label, as a rectangle
+  const p = pos[id], r = rad[id], h = Math.max(r, 9);
+  return { x1: p.x - r - 3, x2: p.x + r + 6 + labelW[id], y1: p.y - h - 2, y2: p.y + h + 2 };
+}
+
+function layout(nodes, edges, W, H) {
+  const ids = nodes.map(n => n.doc_id);
+  ids.forEach((id, i) => {
+    const a = 2 * Math.PI * i / Math.max(ids.length, 1);
+    pos[id] = { x: W * 0.42 + Math.cos(a) * W * 0.28 + (seeded(id) - .5) * 20,
+                y: H / 2 + Math.sin(a) * H * 0.36 + (seeded(id + 99) - .5) * 20 };
+  });
+  const k = Math.sqrt((W * H) / Math.max(ids.length, 1)) * 0.95;
+  for (let it = 0; it < 300; it++) {
+    const disp = {}; ids.forEach(id => disp[id] = { x: 0, y: 0 });
+    for (let i = 0; i < ids.length; i++) for (let j = i + 1; j < ids.length; j++) {
+      const a = pos[ids[i]], b = pos[ids[j]];
+      let dx = a.x - b.x, dy = a.y - b.y, d = Math.hypot(dx, dy) || 0.01;
+      const f = (k * k) / d;
+      disp[ids[i]].x += dx / d * f; disp[ids[i]].y += dy / d * f;
+      disp[ids[j]].x -= dx / d * f; disp[ids[j]].y -= dy / d * f;
+    }
+    edges.forEach(([s, t]) => {
+      const a = pos[s], b = pos[t]; if (!a || !b) return;
+      let dx = a.x - b.x, dy = a.y - b.y, d = Math.hypot(dx, dy) || 0.01;
+      const f = (d * d) / k;
+      disp[s].x -= dx / d * f; disp[s].y -= dy / d * f;
+      disp[t].x += dx / d * f; disp[t].y += dy / d * f;
+    });
+    const temp = 16 * (1 - it / 300) + 0.3;
+    ids.forEach(id => {
+      const d = disp[id], m = Math.hypot(d.x, d.y) || 1;
+      pos[id].x += d.x / m * Math.min(m, temp) + (W * 0.42 - pos[id].x) * 0.004;
+      pos[id].y += d.y / m * Math.min(m, temp) + (H / 2 - pos[id].y) * 0.006;
+      clamp(id, W, H);
+    });
+  }
+  // push apart anything whose circle + label overlaps another one
+  for (let it = 0; it < 400; it++) {
+    let moved = false;
+    for (let i = 0; i < ids.length; i++) for (let j = i + 1; j < ids.length; j++) {
+      const A = box(ids[i]), B = box(ids[j]);
+      const ox = Math.min(A.x2, B.x2) - Math.max(A.x1, B.x1);
+      const oy = Math.min(A.y2, B.y2) - Math.max(A.y1, B.y1);
+      if (ox <= 0 || oy <= 0) continue;
+      moved = true;
+      const pa = pos[ids[i]], pb = pos[ids[j]];
+      if (oy < ox) {                        // cheaper to separate up/down
+        const s = (pa.y <= pb.y ? -1 : 1) * (oy / 2 + 1);
+        pa.y += s; pb.y -= s;
+      } else {
+        const s = (pa.x <= pb.x ? -1 : 1) * (ox / 2 + 1);
+        pa.x += s; pb.x -= s;
+      }
+      clamp(ids[i], W, H); clamp(ids[j], W, H);
+    }
+    if (!moved) break;
+  }
+}
+
+function clamp(id, W, H) {
+  const p = pos[id], r = rad[id] || 12, h = Math.max(r, 9);
+  p.x = Math.max(r + 6, Math.min(W - r - 10 - (labelW[id] || 0), p.x));
+  p.y = Math.max(h + 6, Math.min(H - h - 6, p.y));
+}
+
+function drawGraph() {
+  const svg = $("graph"), W = svg.clientWidth || 600, H = svg.clientHeight || 540;
+  const { nodes, edges } = graph;
+  const maxImp = Math.max(1, ...nodes.map(n => n.importance));
+  nodes.forEach(n => {
+    rad[n.doc_id] = 9 + 15 * Math.sqrt(n.importance / maxImp);
+    labelW[n.doc_id] = shortTitle(n.title).length * 6.1;
+  });
+  const key = JSON.stringify([W, H, nodes.map(n => [n.doc_id, Math.round(rad[n.doc_id])]), edges]);
+  if (key !== layoutKey) { layout(nodes, edges, W, H); layoutKey = key; }
+  let s = `<defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#c4cad4"/></marker>
+    <marker id="arrHot" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2f6fde"/></marker></defs>`;
+  edges.forEach(([a, b]) => {
+    const p = pos[a], q = pos[b]; if (!p || !q) return;
+    const dx = q.x - p.x, dy = q.y - p.y, d = Math.hypot(dx, dy) || 1;
+    const x1 = p.x + dx / d * rad[a], y1 = p.y + dy / d * rad[a];
+    const x2 = q.x - dx / d * (rad[b] + 2), y2 = q.y - dy / d * (rad[b] + 2);
+    const hot = hits.has(b);
+    s += `<line class="edge ${hot ? "hot" : ""}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" marker-end="url(#${hot ? "arrHot" : "arr"})"/>`;
+  });
+  nodes.forEach(n => {
+    const p = pos[n.doc_id], cls = justAdded.has(n.doc_id) ? "new" : hits.has(n.doc_id) ? "hit" : "";
+    s += `<g class="node ${cls}" transform="translate(${p.x},${p.y})">
+      <title>${esc(n.title)} - PageRank ${n.pagerank} (importance ${n.importance}), linked from ${n.links_in}</title>
+      <circle r="${rad[n.doc_id]}"/><text class="num">${n.doc_id}</text>
+      <text class="lbl" x="${rad[n.doc_id] + 4}" y="4">${esc(shortTitle(n.title))}</text></g>`;
+  });
+  svg.innerHTML = s;
+}
+
+function drawTable() {
+  const top = [...graph.nodes].sort((a, b) => b.pagerank - a.pagerank);
+  const max = top[0]?.pagerank || 1;
+  $("prTable").innerHTML = `<tr><th>#</th><th>Page</th><th>Linked from</th><th>PageRank</th><th style="width:28%"></th></tr>` +
+    top.slice(0, 8).map((n, i) => `<tr><td>${i + 1}</td><td>${esc(n.title)}</td><td>${n.links_in}</td>
+      <td>${n.pagerank.toFixed(3)}</td><td><div class="bar" style="width:${100 * n.pagerank / max}%"></div></td></tr>`).join("");
+}
+
+function drawLinkChoices() {
+  const checked = new Set([...document.querySelectorAll("#linkList input:checked")].map(x => +x.value));
+  $("linkList").innerHTML = graph.nodes.map(n =>
+    `<label><input type="checkbox" value="${n.doc_id}" ${checked.has(n.doc_id) ? "checked" : ""}>#${n.doc_id} ${esc(n.title)}</label>`).join("");
+  const nextId = Math.max(0, ...graph.nodes.map(n => n.doc_id), ...graph.ads.map(a => a.doc_id)) + 1;
+  if (!$("pid").dataset.touched) $("pid").value = nextId;
+}
+
+async function refreshGraph() {
+  const g = await api("/api/graph");
+  if (g.error) { setGateway(g.error_type !== "gateway_down"); return; }
+  setGateway(true);
+  const changed = JSON.stringify([g.nodes.map(n => [n.doc_id, n.pagerank]), g.edges, g.ads.length]) !==
+                  JSON.stringify([graph.nodes.map(n => [n.doc_id, n.pagerank]), graph.edges, graph.ads.length]);
+  graph = g;
+  if (changed) { drawGraph(); drawTable(); drawLinkChoices(); }
+}
+
+// ---------------------------------------------------------------- servers
+async function refreshStatus() {
+  const s = await api("/api/status");
+  const m = s.members || {}, c = s.coord || {};
+  if (m.error_type === "gateway_down") {
+    setGateway(false);
+    $("coord").textContent = "The gateway is down, so the servers can't be checked.";
+    $("shards").innerHTML = $("replicas").innerHTML = $("sync").innerHTML = "";
+    return;
+  }
+  setGateway(true);
+  const leader = c.leader?.port;
+  $("coord").innerHTML = leader
+    ? `Leader: <b>index-${leader}</b> (term ${esc(c.leader.term)}) | edit lock: <b>${c.mutex?.owner ? esc(c.mutex.owner) : "free"}</b>${c.mutex?.queue_length ? ` | ${c.mutex.queue_length} waiting` : ""}`
+    : `No agreed leader right now (election in progress?)`;
+  const card = (port, r, isShard) => {
+    const up = r && r.status === "ack";
+    return `<div class="node-card ${up ? "" : "down"}">
+      <div class="n">${isShard ? "index" : "replica"}-${port} ${isShard && port == leader ? '<span class="crown">LEADER</span>' : ""}</div>
+      <div class="sub">${up ? `up | ${r.doc_count} pages | next edit #${r.next_update_id}` : "<b style='color:var(--red)'>DOWN</b>"}</div>
+      ${up ? `<div class="sub">data ${esc(r.digest)}</div>` : ""}</div>`;
+  };
+  $("shards").innerHTML = Object.entries(m.shards || {}).map(([p, r]) => card(p, r, true)).join("");
+  $("replicas").innerHTML = Object.entries(m.replicas || {}).map(([p, r]) => card(p, r, false)).join("");
+  $("sync").innerHTML = m.in_sync ? `<span style="color:var(--green)">OK: All copies match</span>`
+                                  : `<span style="color:var(--amber)">Warning: Not all copies match right now (a server is down or behind)</span>`;
+}
+
+// ---------------------------------------------------------------- publish
+document.querySelectorAll(".tabs button").forEach(function (b) {
+  b.onclick = function () {
+    tab = b.dataset.tab;
+    document.querySelectorAll(".tabs button").forEach(function (x) { x.classList.toggle("on", x === b); });
+    $("adFields").style.display = tab === "ad" ? "" : "none";
+    $("linkField").style.display = tab === "ad" ? "none" : "";
+    $("pubBtn").textContent = tab === "ad" ? "Buy ad (two-phase commit)" : "Publish (two-phase commit)";
+  };
+});
+$("pid").oninput = function () { $("pid").dataset.touched = "1"; };
+
+function checkedLinks() {
+  var out = [];
+  document.querySelectorAll("#linkList input:checked").forEach(function (x) { out.push(Number(x.value)); });
+  return out;
+}
+
+$("pubForm").onsubmit = async function (e) {
+  e.preventDefault();
+  var body = { doc_id: Number($("pid").value), title: $("ptitle").value, body: $("pbody").value };
+  if (tab === "ad") {
+    body.ad = true;
+    body.advertiser = $("adv").value;
+    body.bid = $("bid").value;
+    body.keywords = $("kw").value;
+  } else {
+    body.links = checkedLinks();
+  }
+  $("pubBtn").disabled = true;
+  $("outcome").innerHTML = '<div class="outcome">Asking every copy "ready?" ...</div>';
+  var r = await api("/api/publish", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  $("pubBtn").disabled = false;
+
+  var votes = "";
+  if (r.votes) {
+    votes = '<div class="votes">';
+    Object.keys(r.votes).forEach(function (p) {
+      var v = r.votes[p];
+      var who = (Number(p) < 8010 ? "index-" : "replica-") + p;
+      votes += '<span class="vote ' + (v === "yes" ? "yes" : "no") + '">' + who + ": " + esc(v) + "</span>";
+    });
+    votes += "</div>";
+  }
+
+  if (r.outcome === "committed") {
+    var note = r.in_sync ? "Every copy has it." : "Saved by the quorum; a server that missed it will catch up.";
+    var dup = r.duplicate ? " (duplicate request, same answer)" : "";
+    $("outcome").innerHTML = '<div class="outcome ok"><b>Saved</b> as edit #' + r.update_id +
+      " (" + esc(r.txn_id) + ")" + dup + ". " + note + votes + "</div>";
+    if (!body.ad) justAdded.add(body.doc_id);
+    $("pid").dataset.touched = "";
+    $("ptitle").value = "";
+    $("pbody").value = "";
+    document.querySelectorAll("#linkList input").forEach(function (x) { x.checked = false; });
+    await refreshGraph();
+    drawGraph();
+    refreshStatus();
+  } else if (r.outcome === "aborted") {
+    $("outcome").innerHTML = '<div class="outcome bad"><b>Cancelled</b>, nothing was saved. ' + esc(r.reason) + votes + "</div>";
+  } else {
+    $("outcome").innerHTML = '<div class="outcome bad"><b>Not saved</b>: ' + esc(r.error || "unknown error") + "</div>";
+  }
+};
+
+refreshGraph();
+refreshStatus();
+setInterval(refreshStatus, 3000);
+setInterval(refreshGraph, 4000);
+window.addEventListener("resize", function () { drawGraph(); });
+</script>
+</body>
+</html>
